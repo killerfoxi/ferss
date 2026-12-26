@@ -1,0 +1,545 @@
+//! Shared document shell, top toolbar, collapsible sidebar, modals, and error page.
+
+use ferss_core::{
+    FeedId, FeedOverview, FolderId, ReadFilter, SidebarSummary, SortOrder, StreamScope,
+    StreamViewMode,
+};
+use maud::{DOCTYPE, Html, html};
+
+use super::{
+    feed_is_failing, filter_param, monogram, monogram_hue, sort_param, stream_url, view_param,
+};
+
+const THEME_INIT_SCRIPT: &str = r#"(function(){try{var t=localStorage.getItem("ferss-theme");if(t==="dark"||t==="light"){document.documentElement.dataset.theme=t;}else if(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches){document.documentElement.dataset.theme="dark";}else{document.documentElement.dataset.theme="light";}}catch(_){document.documentElement.dataset.theme="light";}})();"#;
+
+/// Which top-level navigation item is currently active in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveNav {
+    /// Home / Overview (`/`).
+    Overview,
+    /// All Items stream (`/stream/all`).
+    AllItems,
+    /// Specific folder stream (`/stream/folder/{id}`).
+    Folder(FolderId),
+    /// Specific feed stream (`/stream/feed/{id}`).
+    Feed(FeedId),
+    /// Search results (`/search`).
+    Search,
+}
+
+/// Toolbar controls shown when viewing a stream page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamControls {
+    /// Active stream scope.
+    pub scope: StreamScope,
+    /// Active display density.
+    pub view: StreamViewMode,
+    /// Active read filter.
+    pub filter: ReadFilter,
+    /// Active sort order.
+    pub sort: SortOrder,
+    /// Optional feed ID when viewing a single feed (scopes Refresh button).
+    pub refresh_feed_id: Option<FeedId>,
+}
+
+/// Rendering context shared across all full HTML pages.
+#[derive(Debug)]
+pub struct PageContext<'a> {
+    /// Browser `<title>` label (appended with `— ferss`).
+    pub title: &'a str,
+    /// Active sidebar highlight.
+    pub active_nav: ActiveNav,
+    /// Live sidebar navigation and unread/new counts.
+    pub summary: &'a SidebarSummary,
+    /// Current query value pre-filled in the top-bar search box.
+    pub search_query: &'a str,
+    /// Stream-specific toolbar controls, if on a stream view.
+    pub stream_controls: Option<StreamControls>,
+}
+
+fn document_head(title: &str) -> Html {
+    html! {
+        head {
+            meta charset="utf-8";
+            meta name="viewport" content="width=device-width, initial-scale=1";
+            title { (title) " — ferss" }
+            // XSS-SAFETY: `THEME_INIT_SCRIPT` is a compile-time constant inline theme bootstrap.
+            script { (Html::from_already_escaped_const(THEME_INIT_SCRIPT)) }
+            link rel="stylesheet" href="/assets/style.css";
+        }
+    }
+}
+
+/// Renders the full HTML document shell wrapping `main_content`.
+#[must_use]
+pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
+    let active_refresh_feed = ctx
+        .stream_controls
+        .and_then(|c| c.refresh_feed_id)
+        .map(|id| id.to_string());
+
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (document_head(ctx.title))
+            body {
+                div.app-shell {
+                    (topbar(ctx, active_refresh_feed.as_deref()))
+                    div.app-body {
+                        (sidebar(ctx.summary, ctx.active_nav))
+                        main #main-content.main-pane tabindex="-1" {
+                            (main_content)
+                        }
+                    }
+                }
+                (subscribe_modal(ctx.summary))
+                (help_modal())
+                div #toast-container.toast-container aria-live="polite" aria-atomic="false" {}
+                script src="/assets/app.js" defer {}
+            }
+        }
+    }
+}
+
+/// Renders a standalone styled error page when a page route returns an HTTP error.
+#[must_use]
+pub fn error_page(status: u16, heading: &str, message: &str) -> Html {
+    let title = format!("{status} {heading}");
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (document_head(&title))
+            body.error-body {
+                main.error-card role="alert" {
+                    p.error-code { (status) }
+                    h1 { (heading) }
+                    p.error-message { (message) }
+                    div.error-actions {
+                        a.btn.btn-primary href="/" { "Back to Home" }
+                        a.btn href="/stream/all" { "All Items" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
+    html! {
+        header.topbar {
+            div.topbar-left {
+                button #btn-toggle-sidebar.icon-btn
+                    type="button"
+                    title="Toggle sidebar (u)"
+                    aria-label="Toggle sidebar"
+                    aria-controls="sidebar"
+                    aria-expanded="true"
+                {
+                    "☰"
+                }
+                a.brand href="/" {
+                    span.brand-mark aria-hidden="true" { "f" }
+                    span.brand-name { "ferss" }
+                }
+            }
+
+            form.search-form action="/search" method="get" role="search" {
+                input #search-input.search-input
+                    type="search"
+                    name="q"
+                    value=(ctx.search_query)
+                    placeholder="Search entries…"
+                    aria-label="Search entries"
+                    autocomplete="off";
+                kbd.search-hint aria-hidden="true" { "/" }
+            }
+
+            div.topbar-actions {
+                @if let Some(controls) = ctx.stream_controls {
+                    (stream_toolbar(controls))
+                }
+                button #btn-subscribe.btn.btn-primary
+                    type="button"
+                    title="Subscribe to a feed (a)"
+                    data-open-subscribe
+                {
+                    "+ Subscribe"
+                }
+                button #btn-refresh.btn
+                    type="button"
+                    title="Refresh feeds (r)"
+                    data-feed-id=[active_refresh_feed]
+                {
+                    "↻ Refresh"
+                }
+                button #btn-theme-toggle.icon-btn
+                    type="button"
+                    title="Toggle light/dark theme"
+                    aria-label="Toggle theme"
+                {
+                    span.theme-icon-light aria-hidden="true" { "☾" }
+                    span.theme-icon-dark aria-hidden="true" { "☀" }
+                }
+                button #btn-help.icon-btn
+                    type="button"
+                    title="Keyboard shortcuts (?)"
+                    aria-label="Keyboard shortcuts"
+                {
+                    "?"
+                }
+            }
+        }
+    }
+}
+
+fn stream_toolbar(controls: StreamControls) -> Html {
+    let expanded_url = stream_url(
+        controls.scope,
+        StreamViewMode::Expanded,
+        controls.filter,
+        controls.sort,
+    );
+    let list_url = stream_url(
+        controls.scope,
+        StreamViewMode::List,
+        controls.filter,
+        controls.sort,
+    );
+    let unread_url = stream_url(
+        controls.scope,
+        controls.view,
+        ReadFilter::UnreadOnly,
+        controls.sort,
+    );
+    let all_url = stream_url(
+        controls.scope,
+        controls.view,
+        ReadFilter::All,
+        controls.sort,
+    );
+    let newest_url = stream_url(
+        controls.scope,
+        controls.view,
+        controls.filter,
+        SortOrder::NewestFirst,
+    );
+    let oldest_url = stream_url(
+        controls.scope,
+        controls.view,
+        controls.filter,
+        SortOrder::OldestFirst,
+    );
+
+    html! {
+        div.toolbar-controls data-current-view=(view_param(controls.view)) data-current-filter=(filter_param(controls.filter)) data-current-sort=(sort_param(controls.sort)) {
+            div.segmented role="group" aria-label="View mode" {
+                a.seg-btn.(active_class(controls.view == StreamViewMode::Expanded))
+                    href=(expanded_url)
+                    data-view-link="expanded"
+                    title="Expanded view (1)"
+                { "Expanded" }
+                a.seg-btn.(active_class(controls.view == StreamViewMode::List))
+                    href=(list_url)
+                    data-view-link="list"
+                    title="List view (2)"
+                { "List" }
+            }
+            div.segmented role="group" aria-label="Read filter" {
+                a.seg-btn.(active_class(controls.filter == ReadFilter::UnreadOnly))
+                    href=(unread_url)
+                    title="Show unread only"
+                { "Unread" }
+                a.seg-btn.(active_class(controls.filter == ReadFilter::All))
+                    href=(all_url)
+                    title="Show all entries"
+                { "All" }
+            }
+            div.segmented role="group" aria-label="Sort order" {
+                a.seg-btn.(active_class(controls.sort == SortOrder::NewestFirst))
+                    href=(newest_url)
+                    title="Newest first"
+                { "Newest" }
+                a.seg-btn.(active_class(controls.sort == SortOrder::OldestFirst))
+                    href=(oldest_url)
+                    title="Oldest first"
+                { "Oldest" }
+            }
+            button #btn-mark-all-read.btn
+                type="button"
+                title="Mark all as read (Shift+A)"
+            {
+                "Mark all read"
+            }
+        }
+    }
+}
+
+fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
+    html! {
+        aside #sidebar.sidebar aria-label="Feed navigation" {
+            nav.sidebar-nav {
+                ul.sidebar-primary {
+                    li {
+                        a.sidebar-link.(active_class(active == ActiveNav::Overview)) href="/" {
+                            span.sidebar-icon aria-hidden="true" { "⌂" }
+                            span.sidebar-label { "Home" }
+                            @if summary.total_new > 0 {
+                                span #sidebar-total-new.sidebar-new-badge title="New since last visit" {
+                                    "+" (summary.total_new)
+                                }
+                            }
+                        }
+                    }
+                    li {
+                        a.sidebar-link.(active_class(active == ActiveNav::AllItems)) href="/stream/all" {
+                            span.sidebar-icon aria-hidden="true" { "▤" }
+                            span.sidebar-label { "All Items" }
+                            span #sidebar-total-unread.sidebar-count.(zero_class(summary.total_unread)) {
+                                (summary.total_unread)
+                            }
+                        }
+                    }
+                }
+
+                div.sidebar-controls {
+                    button #btn-sidebar-unread-only.sidebar-mini-btn
+                        type="button"
+                        aria-pressed="false"
+                        title="Hide feeds with no unread entries"
+                    {
+                        "Unread only"
+                    }
+                    button #btn-new-folder.sidebar-mini-btn
+                        type="button"
+                        aria-expanded="false"
+                        aria-controls="new-folder-form"
+                    {
+                        "+ Folder"
+                    }
+                }
+
+                form #new-folder-form.sidebar-folder-form hidden {
+                    input #new-folder-name.input-compact
+                        type="text"
+                        name="name"
+                        placeholder="Folder name"
+                        maxlength="120"
+                        required;
+                    button.btn.btn-sm.btn-primary type="submit" { "Add" }
+                }
+
+                @if !summary.folders.is_empty() {
+                    div.sidebar-section {
+                        h2.sidebar-heading { "Folders" }
+                        @for folder_ov in &summary.folders {
+                            @let folder_id = folder_ov.folder.id;
+                            details.sidebar-folder open
+                                data-folder-id=(folder_id)
+                                data-unread-count=(folder_ov.unread_count)
+                            {
+                                summary.sidebar-folder-summary {
+                                    a.sidebar-folder-link.(active_class(active == ActiveNav::Folder(folder_id)))
+                                        href=(format!("/stream/folder/{folder_id}"))
+                                    {
+                                        span.sidebar-label { (folder_ov.folder.name.as_str()) }
+                                        span.sidebar-count.(zero_class(folder_ov.unread_count))
+                                            data-folder-unread-id=(folder_id)
+                                        {
+                                            (folder_ov.unread_count)
+                                        }
+                                    }
+                                }
+                                ul.sidebar-feed-list {
+                                    @for feed_ov in &folder_ov.feeds {
+                                        (sidebar_feed_item(feed_ov, active))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                @if !summary.uncategorized.is_empty() {
+                    div.sidebar-section {
+                        h2.sidebar-heading { "Uncategorized" }
+                        ul.sidebar-feed-list {
+                            @for feed_ov in &summary.uncategorized {
+                                (sidebar_feed_item(feed_ov, active))
+                            }
+                        }
+                    }
+                }
+
+                @if summary.folders.is_empty() && summary.uncategorized.is_empty() {
+                    p.sidebar-empty { "No feeds yet. Click + Subscribe to add one." }
+                }
+            }
+        }
+        div #sidebar-backdrop.sidebar-backdrop hidden {}
+    }
+}
+
+fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
+    let feed = &feed_ov.feed;
+    let title = feed.display_title();
+    let is_failing = feed_is_failing(feed);
+    let hue = monogram_hue(title);
+
+    html! {
+        li.sidebar-feed
+            data-feed-id=(feed.id)
+            data-unread-count=(feed_ov.unread_count)
+        {
+            a.sidebar-feed-link.(active_class(active == ActiveNav::Feed(feed.id)))
+                href=(format!("/stream/feed/{}", feed.id))
+                title=(title)
+            {
+                span.monogram.(format!("monogram-{hue}")) aria-hidden="true" {
+                    (monogram(title))
+                }
+                span.sidebar-label { (title) }
+                @if is_failing {
+                    span.sidebar-warn title=[feed.last_error.as_deref()] aria-label="Fetch error" { "!" }
+                }
+                span.sidebar-count.(zero_class(feed_ov.unread_count))
+                    data-feed-unread-id=(feed.id)
+                {
+                    (feed_ov.unread_count)
+                }
+            }
+        }
+    }
+}
+
+fn subscribe_modal(summary: &SidebarSummary) -> Html {
+    html! {
+        div #subscribe-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="subscribe-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card {
+                div.modal-header {
+                    h2 #subscribe-modal-title { "Subscribe to a feed" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close modal" { "×" }
+                }
+
+                div #subscribe-step-discover.modal-body {
+                    p.modal-hint {
+                        "Paste any website, blog, YouTube channel, Reddit, GitHub repo, or direct RSS/Atom/JSON Feed URL."
+                    }
+                    form #discover-form.stack-form {
+                        label.field-label for="subscribe-url-input" { "Website or feed URL" }
+                        input #subscribe-url-input.input
+                            type="text"
+                            inputmode="url"
+                            name="url"
+                            placeholder="https://example.com or example.com/feed.xml"
+                            autocomplete="off"
+                            required;
+                        div #subscribe-error.form-error hidden role="alert" {}
+                        div.modal-footer {
+                            button.btn type="button" data-close-modal { "Cancel" }
+                            button #btn-discover.btn.btn-primary type="submit" { "Discover" }
+                        }
+                    }
+                }
+
+                div #subscribe-step-confirm.modal-body hidden {
+                    form #subscribe-confirm-form.stack-form {
+                        div #subscribe-candidates.candidate-list {}
+
+                        div.field-row {
+                            label.field-label for="subscribe-custom-title" { "Custom title (optional, single feed)" }
+                            input #subscribe-custom-title.input
+                                type="text"
+                                name="custom_title"
+                                placeholder="Leave blank to use discovered title";
+                        }
+
+                        div.field-row {
+                            label.field-label for="subscribe-folder" { "Folder" }
+                            select #subscribe-folder.select name="folder_id" {
+                                option value="" { "Uncategorized" }
+                                @for folder_ov in &summary.folders {
+                                    option value=(folder_ov.folder.id) { (folder_ov.folder.name.as_str()) }
+                                }
+                            }
+                        }
+
+                        label.checkbox-row {
+                            input #subscribe-full-text type="checkbox" name="fetch_full_text";
+                            span { "Auto-extract full article text on poll" }
+                        }
+
+                        div #subscribe-confirm-error.form-error hidden role="alert" {}
+
+                        div.modal-footer {
+                            button #btn-subscribe-back.btn type="button" { "← Back" }
+                            button #btn-confirm-subscribe.btn.btn-primary type="submit" { "Subscribe" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn help_modal() -> Html {
+    const SHORTCUTS: &[(&str, &str)] = &[
+        ("j", "Next entry (expands in List view, marks read)"),
+        ("k", "Previous entry (expands in List view, marks read)"),
+        (
+            "Space",
+            "Scroll down within active entry; at bottom, advance",
+        ),
+        (
+            "Shift+Space",
+            "Scroll up within active entry; at top, go previous",
+        ),
+        ("n / p", "Scan next / previous headline without expanding"),
+        ("o / Enter", "Expand / collapse active entry in List view"),
+        ("m", "Toggle active entry Read / Unread (Keep Unread)"),
+        ("v", "Open active entry's original URL in a new tab"),
+        ("f", "Fetch / toggle full-article Readability extraction"),
+        ("Shift+A", "Mark all entries in current view as read (Undo)"),
+        ("r", "Refresh current feed (or all feeds)"),
+        ("1 / 2", "Switch to Expanded view / List view"),
+        ("u", "Toggle left sidebar visibility"),
+        ("a", "Open Subscribe modal"),
+        ("/", "Focus full-text search input"),
+        ("g then h", "Go to Home Overview"),
+        ("g then a", "Go to All Items"),
+        ("?", "Toggle this keyboard shortcuts overlay"),
+        ("Esc", "Close active modal or blur search input"),
+    ];
+
+    html! {
+        div #help-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="help-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card.modal-card-wide {
+                div.modal-header {
+                    h2 #help-modal-title { "Keyboard shortcuts" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close shortcuts help" { "×" }
+                }
+                div.modal-body {
+                    table.shortcut-table {
+                        tbody {
+                            @for (key, desc) in SHORTCUTS {
+                                tr {
+                                    td.shortcut-key { kbd { (*key) } }
+                                    td.shortcut-desc { (*desc) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn active_class(is_active: bool) -> &'static str {
+    if is_active { "is-active" } else { "" }
+}
+
+const fn zero_class(count: u64) -> &'static str {
+    if count == 0 { "is-zero" } else { "" }
+}

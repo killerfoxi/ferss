@@ -737,7 +737,10 @@ async fn hydrate_entries_by_id(
          WHERE f.deleted_at IS NULL AND e.id IN ({placeholders}){read_clause}",
         rows::STREAM_ENTRY_COLUMNS
     );
-    let params = entry_ids.iter().map(|id| Value::Text(id.to_string()));
+    let params: Vec<Value> = entry_ids
+        .iter()
+        .map(|id| Value::Text(id.to_string()))
+        .collect();
     let mut results = conn.query(&sql, params_from_iter(params)).await?;
     let mut entries = HashMap::with_capacity(entry_ids.len());
     while let Some(row) = results.next().await? {

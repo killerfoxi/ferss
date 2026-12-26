@@ -1,0 +1,632 @@
+//! JSON and HTML-fragment API endpoints powering interactive UI controls.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use ferss_core::{
+    EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
+    RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UnixMillis,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::WebState;
+use crate::error::{ApiError, WebError};
+use crate::templates::stream;
+
+use super::{NormalizedStreamOptions, load_stream_page, parse_scope_spec};
+
+/// Request body for `POST /api/discover`.
+#[derive(Debug, Deserialize)]
+pub struct DiscoverRequest {
+    /// User-supplied website or direct feed URL.
+    pub url: String,
+}
+
+/// Discovered feed candidate returned by `POST /api/discover`.
+#[derive(Debug, Serialize)]
+pub struct DiscoverCandidateDto {
+    /// Canonical feed URL.
+    pub url: String,
+    /// Discovered feed title.
+    pub title: String,
+    /// Display label for format (`"RSS"`, `"Atom"`, or `"JSON Feed"`).
+    pub format: String,
+}
+
+/// Response body for `POST /api/discover`.
+#[derive(Debug, Serialize)]
+pub struct DiscoverResponse {
+    /// Verified feed candidates.
+    pub candidates: Vec<DiscoverCandidateDto>,
+}
+
+/// Discovers RSS, Atom, or JSON Feed candidates from a website or feed URL (`POST /api/discover`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the URL is invalid, unreachable, or exposes no feeds.
+pub async fn discover(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<DiscoverRequest>,
+) -> Result<Json<DiscoverResponse>, ApiError> {
+    let candidates = state
+        .service()
+        .discover_feeds(&body.url)
+        .await?
+        .into_iter()
+        .map(|feed| DiscoverCandidateDto {
+            url: feed.url.as_str().to_owned(),
+            title: feed.title.as_str().to_owned(),
+            format: feed.format.as_str().to_owned(),
+        })
+        .collect();
+    Ok(Json(DiscoverResponse { candidates }))
+}
+
+/// Request body for `POST /api/feeds`.
+#[derive(Debug, Deserialize)]
+pub struct SubscribeFeedRequest {
+    /// Canonical feed URL to subscribe to.
+    pub url: String,
+    /// Optional custom title override.
+    pub custom_title: Option<String>,
+    /// Optional folder ID.
+    pub folder_id: Option<String>,
+    /// Whether to auto-extract full article text on ingest.
+    #[serde(default)]
+    pub fetch_full_text: bool,
+}
+
+/// JSON-serializable summary of a [`RefreshOutcome`].
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RefreshOutcomeDto {
+    /// Feed fetch succeeded and ingested new entries.
+    Updated {
+        /// Feed that was refreshed.
+        feed_id: FeedId,
+        /// New entries ingested.
+        entries_added: usize,
+        /// New entries with full text extracted.
+        full_text_extracted: usize,
+        /// Permanent redirect destination if updated.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        redirected_to: Option<String>,
+    },
+    /// Feed returned `304 Not Modified`.
+    NotModified {
+        /// Feed that was refreshed.
+        feed_id: FeedId,
+        /// Permanent redirect destination if updated.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        redirected_to: Option<String>,
+    },
+    /// Feed fetch or parse failed.
+    Failed {
+        /// Feed that was refreshed.
+        feed_id: FeedId,
+        /// Human-readable failure message.
+        error: String,
+        /// Next scheduled poll timestamp on failure.
+        next_poll_at: UnixMillis,
+    },
+}
+
+impl From<RefreshOutcome> for RefreshOutcomeDto {
+    fn from(outcome: RefreshOutcome) -> Self {
+        match outcome.status {
+            RefreshStatus::Updated {
+                entries_added,
+                full_text_extracted,
+                redirected_to,
+            } => Self::Updated {
+                feed_id: outcome.feed_id,
+                entries_added,
+                full_text_extracted,
+                redirected_to: redirected_to.map(String::from),
+            },
+            RefreshStatus::NotModified { redirected_to } => Self::NotModified {
+                feed_id: outcome.feed_id,
+                redirected_to: redirected_to.map(String::from),
+            },
+            RefreshStatus::Failed {
+                error,
+                next_poll_at,
+            } => Self::Failed {
+                feed_id: outcome.feed_id,
+                error,
+                next_poll_at,
+            },
+        }
+    }
+}
+
+/// Response body for `POST /api/feeds`.
+#[derive(Debug, Serialize)]
+pub struct SubscribeFeedResponse {
+    /// Persisted feed subscription.
+    pub feed: Feed,
+    /// Number of entries added during the initial fetch.
+    pub entries_added: usize,
+    /// Detailed outcome of the initial refresh.
+    pub refresh: RefreshOutcomeDto,
+    /// URL to navigate to in the UI.
+    pub redirect_url: String,
+}
+
+/// Subscribes to a feed and executes an immediate initial fetch (`POST /api/feeds`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the URL/folder ID is invalid, already subscribed, or persistence fails.
+pub async fn subscribe_feed(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SubscribeFeedRequest>,
+) -> Result<(StatusCode, Json<SubscribeFeedResponse>), ApiError> {
+    let url = FeedUrl::parse_user_input(&body.url)?;
+    let custom_title = parse_optional_feed_title(body.custom_title.as_deref())?;
+    let folder_id = parse_optional_folder_id(body.folder_id.as_deref())?;
+
+    let outcome = state
+        .service()
+        .subscribe(url, custom_title, folder_id, body.fetch_full_text)
+        .await?;
+    let entries_added = match &outcome.refresh.status {
+        RefreshStatus::Updated { entries_added, .. } => *entries_added,
+        RefreshStatus::NotModified { .. } | RefreshStatus::Failed { .. } => 0,
+    };
+    let redirect_url = format!("/stream/feed/{}", outcome.feed.id);
+    Ok((
+        StatusCode::CREATED,
+        Json(SubscribeFeedResponse {
+            feed: outcome.feed,
+            entries_added,
+            refresh: RefreshOutcomeDto::from(outcome.refresh),
+            redirect_url,
+        }),
+    ))
+}
+
+/// Three-state JSON patch field distinguishing omitted keys, explicit `null`, and values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PatchField<T> {
+    /// Key was omitted; keep existing stored value.
+    #[default]
+    Unchanged,
+    /// Key was explicitly set to `null`; clear stored value.
+    Clear,
+    /// Key was set to a concrete value.
+    Set(T),
+}
+
+/// Request body for `PATCH /api/feeds/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateFeedRequest {
+    /// Optional custom title override (omit to keep, `null` or `""` to clear).
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub custom_title: PatchField<String>,
+    /// Optional folder ID (omit to keep, `null` or `""` to uncategorize).
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub folder_id: PatchField<String>,
+    /// Optional auto full-text extraction flag (omit to keep).
+    pub fetch_full_text: Option<bool>,
+}
+
+/// Response body for `PATCH /api/feeds/{id}`.
+#[derive(Debug, Serialize)]
+pub struct FeedResponse {
+    /// Updated feed metadata.
+    pub feed: Feed,
+}
+
+/// Updates feed display title, folder assignment, or auto full-text setting (`PATCH /api/feeds/{id}`).
+///
+/// # Errors
+/// Returns [`ApiError`] if IDs are invalid, the feed/folder is missing, or persistence fails.
+pub async fn update_feed(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<UpdateFeedRequest>,
+) -> Result<Json<FeedResponse>, ApiError> {
+    let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
+    let existing = state
+        .store()
+        .feed(feed_id)
+        .await?
+        .ok_or_else(|| WebError::not_found(format!("feed {feed_id} not found")))?;
+
+    let custom_title = match body.custom_title {
+        PatchField::Set(raw) => parse_optional_feed_title(Some(&raw))?,
+        PatchField::Clear => None,
+        PatchField::Unchanged => existing.custom_title,
+    };
+    let folder_id = match body.folder_id {
+        PatchField::Set(raw) => parse_optional_folder_id(Some(&raw))?,
+        PatchField::Clear => None,
+        PatchField::Unchanged => existing.folder_id,
+    };
+    let fetch_full_text = body.fetch_full_text.unwrap_or(existing.fetch_full_text);
+
+    let feed = state
+        .store()
+        .update_feed(
+            feed_id,
+            FeedUpdate {
+                custom_title,
+                folder_id,
+                fetch_full_text,
+            },
+            UnixMillis::now(),
+        )
+        .await?;
+    Ok(Json(FeedResponse { feed }))
+}
+
+/// Response body for `DELETE /api/feeds/{id}` and `DELETE /api/folders/{id}`.
+#[derive(Debug, Serialize)]
+pub struct DeletedResponse {
+    /// Always `true`.
+    pub deleted: bool,
+    /// Deleted resource identifier.
+    pub id: String,
+}
+
+/// Unsubscribes from a feed (`DELETE /api/feeds/{id}`).
+///
+/// # Errors
+/// Returns [`ApiError`] if `id` is invalid, the feed is missing, or persistence fails.
+pub async fn delete_feed(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<DeletedResponse>, ApiError> {
+    let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
+    state
+        .store()
+        .unsubscribe_feed(feed_id, UnixMillis::now())
+        .await?;
+    Ok(Json(DeletedResponse {
+        deleted: true,
+        id: feed_id.to_string(),
+    }))
+}
+
+/// Response body for `POST /api/feeds/{id}/refresh`.
+#[derive(Debug, Serialize)]
+pub struct RefreshFeedResponse {
+    /// Single feed refresh outcome.
+    pub outcome: RefreshOutcomeDto,
+    /// Refreshed sidebar summary counts.
+    pub counts: SidebarSummary,
+}
+
+/// Triggers an immediate refresh of a single feed (`POST /api/feeds/{id}/refresh`).
+///
+/// # Errors
+/// Returns [`ApiError`] if `id` is invalid, the feed is missing, or persistence fails.
+pub async fn refresh_feed(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<RefreshFeedResponse>, ApiError> {
+    let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
+    let outcome = state.service().refresh_feed(feed_id).await?;
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(RefreshFeedResponse {
+        outcome: RefreshOutcomeDto::from(outcome),
+        counts,
+    }))
+}
+
+/// Response body for `POST /api/refresh`.
+#[derive(Debug, Serialize)]
+pub struct RefreshAllResponse {
+    /// Per-feed refresh outcomes.
+    pub outcomes: Vec<RefreshOutcomeDto>,
+    /// Refreshed sidebar summary counts.
+    pub counts: SidebarSummary,
+}
+
+/// Triggers an immediate refresh of all active feeds (`POST /api/refresh`).
+///
+/// # Errors
+/// Returns [`ApiError`] if listing feeds or persisting poll outcomes fails.
+pub async fn refresh_all(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<RefreshAllResponse>, ApiError> {
+    let outcomes = state
+        .service_arc()
+        .refresh_all_feeds()
+        .await?
+        .into_iter()
+        .map(RefreshOutcomeDto::from)
+        .collect();
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(RefreshAllResponse { outcomes, counts }))
+}
+
+/// Request body for `POST /api/folders` and `PATCH /api/folders/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct FolderNameRequest {
+    /// Folder display name.
+    pub name: String,
+}
+
+/// Response body for `POST /api/folders` and `PATCH /api/folders/{id}`.
+#[derive(Debug, Serialize)]
+pub struct FolderResponse {
+    /// Created or updated folder metadata.
+    pub folder: Folder,
+}
+
+/// Creates a new folder (`POST /api/folders`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the name is invalid, already exists, or persistence fails.
+pub async fn create_folder(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<FolderNameRequest>,
+) -> Result<(StatusCode, Json<FolderResponse>), ApiError> {
+    let name = FolderName::parse(&body.name)?;
+    let folder = state.store().create_folder(name, UnixMillis::now()).await?;
+    Ok((StatusCode::CREATED, Json(FolderResponse { folder })))
+}
+
+/// Renames an existing folder (`PATCH /api/folders/{id}`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the ID/name is invalid, missing, duplicates another folder, or fails.
+pub async fn rename_folder(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<FolderNameRequest>,
+) -> Result<Json<FolderResponse>, ApiError> {
+    let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
+    let name = FolderName::parse(&body.name)?;
+    state
+        .store()
+        .rename_folder(folder_id, name, UnixMillis::now())
+        .await?;
+    let folder = state
+        .store()
+        .folder(folder_id)
+        .await?
+        .ok_or_else(|| WebError::not_found(format!("folder {folder_id} not found")))?;
+    Ok(Json(FolderResponse { folder }))
+}
+
+/// Soft-deletes a folder and moves its feeds to Uncategorized (`DELETE /api/folders/{id}`).
+///
+/// # Errors
+/// Returns [`ApiError`] if `id` is invalid, the folder is missing, or persistence fails.
+pub async fn delete_folder(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<DeletedResponse>, ApiError> {
+    let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
+    state
+        .store()
+        .delete_folder(folder_id, UnixMillis::now())
+        .await?;
+    Ok(Json(DeletedResponse {
+        deleted: true,
+        id: folder_id.to_string(),
+    }))
+}
+
+/// Request body for `POST /api/entries/read`.
+#[derive(Debug, Deserialize)]
+pub struct SetEntriesReadRequest {
+    /// Target entry IDs.
+    pub entry_ids: Vec<EntryId>,
+    /// Desired read state (`true` = read, `false` = unread).
+    pub is_read: bool,
+}
+
+/// Response body for `POST /api/entries/read`.
+#[derive(Debug, Serialize)]
+pub struct SetEntriesReadResponse {
+    /// Number of requested entry IDs processed.
+    pub updated: usize,
+    /// Resulting read state applied.
+    pub is_read: bool,
+    /// Updated sidebar unread/new counts.
+    pub counts: SidebarSummary,
+}
+
+/// Sets read/unread state on a batch of entries (`POST /api/entries/read`).
+///
+/// # Errors
+/// Returns [`ApiError`] if updating entries or recomputing counts fails.
+pub async fn set_entries_read(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SetEntriesReadRequest>,
+) -> Result<Json<SetEntriesReadResponse>, ApiError> {
+    let updated = body.entry_ids.len();
+    state
+        .store()
+        .set_entries_read(&body.entry_ids, body.is_read, UnixMillis::now())
+        .await?;
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(SetEntriesReadResponse {
+        updated,
+        is_read: body.is_read,
+        counts,
+    }))
+}
+
+/// Request body for `POST /api/stream/mark-all-read`.
+#[derive(Debug, Deserialize)]
+pub struct MarkAllReadRequest {
+    /// Stream scope (`"all"`, `"folder:<id>"`, or `"feed:<id>"`).
+    pub scope: String,
+    /// Snapshot upper bound (`fetched_at <= fetched_at_lte`) protecting newly fetched items.
+    pub fetched_at_lte: i64,
+}
+
+/// Response body for `POST /api/stream/mark-all-read`.
+#[derive(Debug, Serialize)]
+pub struct MarkAllReadResponse {
+    /// Entry IDs transitioned to read (enables instant Undo).
+    pub affected_entry_ids: Vec<EntryId>,
+    /// Updated sidebar unread/new counts.
+    pub counts: SidebarSummary,
+}
+
+/// Marks all unread entries within `scope` up to `fetched_at_lte` as read (`POST /api/stream/mark-all-read`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the scope is malformed or database persistence fails.
+pub async fn mark_all_read(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<MarkAllReadRequest>,
+) -> Result<Json<MarkAllReadResponse>, ApiError> {
+    let scope = parse_scope_spec(&body.scope)?;
+    let fetched_at_lte = UnixMillis::from_millis(body.fetched_at_lte);
+    let affected_entry_ids = state
+        .store()
+        .mark_all_read(scope, fetched_at_lte, UnixMillis::now())
+        .await?;
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(MarkAllReadResponse {
+        affected_entry_ids,
+        counts,
+    }))
+}
+
+/// Response body for `POST /api/entries/{id}/full-text`.
+#[derive(Debug, Serialize)]
+pub struct FullTextResponse {
+    /// Entry identifier.
+    pub entry_id: EntryId,
+    /// Sanitized Readability HTML body.
+    pub full_text_html: String,
+    /// Extracted plain text (used for snippets and Tantivy FTS).
+    pub plain_text: String,
+}
+
+/// Fetches, extracts, sanitizes, and caches full article text (`POST /api/entries/{id}/full-text`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the entry is missing, has no URL, or upstream extraction fails.
+pub async fn fetch_full_text(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<FullTextResponse>, ApiError> {
+    let entry_id: EntryId = raw_id.parse().map_err(WebError::from)?;
+    let entry = state.service().fetch_entry_full_text(entry_id).await?;
+    let full_text_html = entry
+        .full_text_html
+        .as_ref()
+        .map_or_else(String::new, |html| html.as_str().to_owned());
+    Ok(Json(FullTextResponse {
+        entry_id: entry.id,
+        full_text_html,
+        plain_text: entry.plain_text,
+    }))
+}
+
+/// Query parameters for `GET /api/stream/entries`.
+///
+/// Fields are kept flat because `serde_urlencoded` cannot deserialize `#[serde(flatten)]`
+/// alongside integer query parameters.
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamEntriesParams {
+    /// Scope token (`"all"`, `"folder:<id>"`, or `"feed:<id>"`).
+    pub scope: Option<String>,
+    /// Display mode (`"expanded"` or `"list"`).
+    pub view: Option<String>,
+    /// Read filter (`"unread"` or `"all"`).
+    pub filter: Option<String>,
+    /// Sort order (`"newest"` or `"oldest"`).
+    pub sort: Option<String>,
+    /// Row offset for pagination.
+    pub offset: Option<u32>,
+}
+
+/// Response body for `GET /api/stream/entries`.
+#[derive(Debug, Serialize)]
+pub struct StreamEntriesResponse {
+    /// Server-rendered HTML fragment of `<article class="entry">` elements.
+    pub html: String,
+    /// Whether additional entries exist after this page.
+    pub has_more: bool,
+    /// Next offset to fetch if `has_more` is `true`.
+    pub next_offset: u32,
+    /// Number of entries included in `html`.
+    pub count: usize,
+}
+
+/// Returns the next page of stream entries as a rendered HTML fragment (`GET /api/stream/entries`).
+///
+/// # Errors
+/// Returns [`ApiError`] if the scope is malformed or querying entries fails.
+pub async fn stream_entries(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<StreamEntriesParams>,
+) -> Result<Json<StreamEntriesResponse>, ApiError> {
+    let scope = params
+        .scope
+        .as_deref()
+        .map_or(Ok(StreamScope::All), parse_scope_spec)?;
+    let options = NormalizedStreamOptions::from_raw(
+        params.view.as_deref(),
+        params.filter.as_deref(),
+        params.sort.as_deref(),
+        params.offset,
+    );
+    let page = load_stream_page(&state, scope, options).await?;
+    let count = page.entries.len();
+    let html = stream::render_entries_fragment(&page.entries, options.view, UnixMillis::now())
+        .into_string();
+    Ok(Json(StreamEntriesResponse {
+        html,
+        has_more: page.has_more,
+        next_offset: page.next_offset,
+        count,
+    }))
+}
+
+/// Response body for `POST /api/session/clear-new`.
+#[derive(Debug, Serialize)]
+pub struct ClearNewResponse {
+    /// Always `true`.
+    pub cleared: bool,
+    /// Updated sidebar counts reflecting zero new markers.
+    pub counts: SidebarSummary,
+}
+
+/// Clears all "New since last visit" markers (`POST /api/session/clear-new`).
+///
+/// # Errors
+/// Returns [`ApiError`] if updating the session watermark or recomputing counts fails.
+pub async fn clear_new(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<ClearNewResponse>, ApiError> {
+    state.store().clear_new_markers(UnixMillis::now()).await?;
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(ClearNewResponse {
+        cleared: true,
+        counts,
+    }))
+}
+
+fn parse_optional_feed_title(raw: Option<&str>) -> Result<Option<FeedTitle>, WebError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => FeedTitle::parse(value).map(Some).map_err(Into::into),
+    }
+}
+
+fn parse_optional_folder_id(raw: Option<&str>) -> Result<Option<FolderId>, WebError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => value.parse::<FolderId>().map(Some).map_err(Into::into),
+    }
+}
+
+/// Distinguishes omitted JSON keys (`Unchanged`) from explicit `null` (`Clear`) and values.
+fn deserialize_patch_field<'de, D>(deserializer: D) -> Result<PatchField<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.map_or(PatchField::Clear, PatchField::Set))
+}
