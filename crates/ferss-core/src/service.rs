@@ -1,0 +1,636 @@
+//! High-level application service coordinating discovery, fetching, ingestion, and background polling.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{self, MissedTickBehavior};
+
+use crate::content::{ExtractArticleError, extract_full_article};
+use crate::db::{
+    IngestEntriesError, ListFeedsError, PruneError, QueryStreamError, RecordPollError,
+    SaveFullTextError, Store, SubscribeFeedError, UpdateFeedError, UpdateFeedUrlError,
+};
+use crate::discovery::{DiscoverFeedsError, DiscoveredFeed, discover_feeds};
+use crate::domain::{
+    EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId, NewFeed, PollSuccess,
+    PruneStats, RetentionPolicy, StreamEntry, UnixMillis,
+};
+use crate::fetch::{
+    BuildHttpClientError, FeedFetchOutcome, FeedHttpClient, FeedHttpClientConfig, FetchPageError,
+    FetchedFeed, ParseFeedError, parse_feed,
+};
+use crate::poller::{PollerConfig, compute_next_poll_at};
+
+const MAX_DUE_BATCH: u32 = 256;
+const POLL_TICK_CAP: Duration = Duration::from_secs(60);
+
+/// Result of subscribing to a feed and immediately performing its initial refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscribeOutcome {
+    /// Persisted feed subscription (reflecting any redirect or initial poll status).
+    pub feed: Feed,
+    /// Outcome of the immediate initial fetch.
+    pub refresh: RefreshOutcome,
+}
+
+/// Result of refreshing a single feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshOutcome {
+    /// Feed that was refreshed.
+    pub feed_id: FeedId,
+    /// Outcome status.
+    pub status: RefreshStatus,
+}
+
+/// Detailed status of a single feed refresh attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshStatus {
+    /// HTTP `200` with parsed feed entries ingested.
+    Updated {
+        /// Number of new entries inserted into the store.
+        entries_added: usize,
+        /// Number of newly ingested entries that had full text auto-extracted.
+        full_text_extracted: usize,
+        /// New canonical feed URL if a permanent redirect (`301`/`308`) occurred.
+        redirected_to: Option<FeedUrl>,
+    },
+    /// HTTP `304 Not Modified`.
+    NotModified {
+        /// New canonical feed URL if a permanent redirect (`301`/`308`) occurred.
+        redirected_to: Option<FeedUrl>,
+    },
+    /// Fetch or parse failed; failure count incremented and backoff scheduled.
+    Failed {
+        /// Human-readable error message stored on the feed.
+        error: String,
+        /// Scheduled next retry timestamp.
+        next_poll_at: UnixMillis,
+    },
+}
+
+/// Error returned when subscribing to a feed via [`ReaderService::subscribe`].
+#[derive(Debug, Error)]
+pub enum SubscribeError {
+    /// Persisting the subscription failed.
+    #[error(transparent)]
+    Store(#[from] SubscribeFeedError),
+    /// Persisting the initial custom title override failed.
+    #[error(transparent)]
+    CustomTitle(#[from] UpdateFeedError),
+    /// Immediate initial refresh failed unexpectedly at the storage layer.
+    #[error(transparent)]
+    Refresh(#[from] RefreshFeedError),
+}
+
+/// Error returned when refreshing a single feed fails at the storage layer.
+///
+/// Network, HTTP status, and feed-parse failures are captured inside
+/// [`RefreshStatus::Failed`] and persisted as poll backoff state instead of
+/// failing the refresh call.
+#[derive(Debug, Error)]
+pub enum RefreshFeedError {
+    /// Target feed does not exist or was unsubscribed.
+    #[error("feed {feed_id} not found")]
+    NotFound {
+        /// Missing feed ID.
+        feed_id: FeedId,
+    },
+    /// Reading the feed row failed.
+    #[error(transparent)]
+    LoadFeed(#[from] ListFeedsError),
+    /// Ingesting parsed entries failed.
+    #[error(transparent)]
+    Ingest(#[from] IngestEntriesError),
+    /// Updating poll state failed.
+    #[error(transparent)]
+    RecordPoll(#[from] RecordPollError),
+    /// Updating the feed URL on permanent redirect failed.
+    #[error(transparent)]
+    RedirectUpdate(#[from] UpdateFeedUrlError),
+}
+
+/// Error returned when listing feeds for a batch refresh fails.
+#[derive(Debug, Error)]
+pub enum RefreshAllError {
+    /// Listing active or due feeds failed.
+    #[error(transparent)]
+    ListFeeds(#[from] ListFeedsError),
+    /// Refreshing an individual feed hit a fatal storage error.
+    #[error(transparent)]
+    Refresh(#[from] RefreshFeedError),
+}
+
+/// Error returned when fetching and caching full article text for an entry fails.
+#[derive(Debug, Error)]
+pub enum FetchFullTextError {
+    /// Target entry does not exist (or its parent feed was deleted).
+    #[error("entry {entry_id} not found")]
+    NotFound {
+        /// Missing entry ID.
+        entry_id: EntryId,
+    },
+    /// Entry has no canonical article URL to fetch.
+    #[error("entry {entry_id} has no article URL")]
+    MissingUrl {
+        /// Entry ID lacking a URL.
+        entry_id: EntryId,
+    },
+    /// Reading the entry from the store failed.
+    #[error(transparent)]
+    Query(#[from] QueryStreamError),
+    /// Downloading the article HTML failed.
+    #[error(transparent)]
+    Fetch(#[from] FetchPageError),
+    /// Readability extraction failed or returned no content.
+    #[error(transparent)]
+    Extract(#[from] ExtractArticleError),
+    /// Persisting the extracted full text or refreshing Tantivy failed.
+    #[error(transparent)]
+    Save(#[from] SaveFullTextError),
+}
+
+/// Application service coordinating discovery, HTTP polling, sanitization, full-text extraction, and pruning.
+#[derive(Debug)]
+pub struct ReaderService {
+    store: Arc<Store>,
+    client: FeedHttpClient,
+    poller_config: PollerConfig,
+    retention: RetentionPolicy,
+}
+
+impl ReaderService {
+    /// Creates a new [`ReaderService`] with explicit dependencies and configuration.
+    #[must_use]
+    pub const fn new(
+        store: Arc<Store>,
+        client: FeedHttpClient,
+        poller_config: PollerConfig,
+        retention: RetentionPolicy,
+    ) -> Self {
+        Self {
+            store,
+            client,
+            poller_config,
+            retention,
+        }
+    }
+
+    /// Creates a [`ReaderService`] using default polling, HTTP, and retention policies.
+    ///
+    /// # Errors
+    /// Returns [`BuildHttpClientError`] if the underlying HTTP client cannot be constructed.
+    pub fn with_defaults(store: Arc<Store>) -> Result<Self, BuildHttpClientError> {
+        let poller_config = PollerConfig::default();
+        let http_config = FeedHttpClientConfig {
+            timeout: poller_config.request_timeout,
+            max_body_bytes: poller_config.max_body_bytes,
+            ..FeedHttpClientConfig::default()
+        };
+        let client = FeedHttpClient::new(http_config)?;
+        Ok(Self::new(
+            store,
+            client,
+            poller_config,
+            RetentionPolicy::default(),
+        ))
+    }
+
+    /// Returns a reference to the underlying [`Store`].
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Discovers valid RSS, Atom, or JSON Feeds from a user-supplied URL or website.
+    ///
+    /// # Errors
+    /// Returns [`DiscoverFeedsError`] if the URL is invalid, unreachable, or exposes no feeds.
+    pub async fn discover_feeds(
+        &self,
+        raw_input: &str,
+    ) -> Result<Vec<DiscoveredFeed>, DiscoverFeedsError> {
+        discover_feeds(&self.client, raw_input).await
+    }
+
+    /// Subscribes to `url` and immediately executes an initial fetch so entries are populated.
+    ///
+    /// # Errors
+    /// Returns [`SubscribeError`] if creating the subscription or persisting initial poll state fails.
+    pub async fn subscribe(
+        &self,
+        url: FeedUrl,
+        custom_title: Option<FeedTitle>,
+        folder_id: Option<FolderId>,
+        fetch_full_text: bool,
+    ) -> Result<SubscribeOutcome, SubscribeError> {
+        let title =
+            FeedTitle::from_optional_or_url(custom_title.as_ref().map(FeedTitle::as_str), &url);
+        let feed = self
+            .store
+            .subscribe_feed(
+                NewFeed {
+                    feed_url: url,
+                    site_url: None,
+                    title,
+                    folder_id,
+                    fetch_full_text,
+                },
+                UnixMillis::now(),
+            )
+            .await?;
+
+        if let Some(override_title) = custom_title {
+            self.store
+                .update_feed(
+                    feed.id,
+                    FeedUpdate {
+                        custom_title: Some(override_title),
+                        folder_id,
+                        fetch_full_text,
+                    },
+                    UnixMillis::now(),
+                )
+                .await?;
+        }
+
+        let refresh = self.refresh_feed(feed.id).await?;
+        let updated_feed = self
+            .store
+            .feed(feed.id)
+            .await
+            .map_err(RefreshFeedError::from)?
+            .unwrap_or(feed);
+        Ok(SubscribeOutcome {
+            feed: updated_feed,
+            refresh,
+        })
+    }
+
+    /// Immediately refreshes a single feed, bypassing backoff schedules.
+    ///
+    /// Handles `304 Not Modified`, permanent redirects (`301`/`308`), entry ingestion,
+    /// optional automatic Readability extraction, and failure backoff persistence.
+    ///
+    /// # Errors
+    /// Returns [`RefreshFeedError`] if the feed is missing or database persistence fails.
+    pub async fn refresh_feed(&self, feed_id: FeedId) -> Result<RefreshOutcome, RefreshFeedError> {
+        let feed = self
+            .store
+            .feed(feed_id)
+            .await?
+            .ok_or(RefreshFeedError::NotFound { feed_id })?;
+        let now = UnixMillis::now();
+        let base_interval = feed
+            .poll_interval_secs
+            .map_or(self.poller_config.default_interval, Duration::from_secs);
+
+        let fetch_result = self
+            .client
+            .fetch_feed(
+                &feed.feed_url,
+                feed.etag.as_deref(),
+                feed.last_modified.as_deref(),
+            )
+            .await;
+
+        let outcome = match fetch_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let next_failures = feed.consecutive_failures.saturating_add(1);
+                let next_poll_at = compute_next_poll_at(
+                    now,
+                    base_interval,
+                    next_failures,
+                    err.retry_after(),
+                    None,
+                );
+                let message = err.to_string();
+                self.store
+                    .record_poll_failure(feed_id, &message, now, next_poll_at)
+                    .await?;
+                return Ok(RefreshOutcome {
+                    feed_id,
+                    status: RefreshStatus::Failed {
+                        error: message,
+                        next_poll_at,
+                    },
+                });
+            }
+        };
+
+        match outcome {
+            FeedFetchOutcome::NotModified {
+                etag,
+                last_modified,
+                cache_max_age,
+                permanent_redirect,
+            } => {
+                let redirected_to = self
+                    .apply_permanent_redirect(&feed, permanent_redirect, now)
+                    .await?;
+                let next_poll_at = compute_next_poll_at(now, base_interval, 0, None, cache_max_age);
+                self.store
+                    .record_poll_not_modified(
+                        feed_id,
+                        &PollSuccess {
+                            etag,
+                            last_modified,
+                            fetched_at: now,
+                            next_poll_at,
+                        },
+                    )
+                    .await?;
+                Ok(RefreshOutcome {
+                    feed_id,
+                    status: RefreshStatus::NotModified { redirected_to },
+                })
+            }
+            FeedFetchOutcome::Updated(fetched) => {
+                self.handle_updated_feed(&feed, fetched, base_interval, now)
+                    .await
+            }
+        }
+    }
+
+    async fn handle_updated_feed(
+        &self,
+        feed: &Feed,
+        fetched: FetchedFeed,
+        base_interval: Duration,
+        now: UnixMillis,
+    ) -> Result<RefreshOutcome, RefreshFeedError> {
+        let redirected_to = self
+            .apply_permanent_redirect(feed, fetched.permanent_redirect, now)
+            .await?;
+        let canonical_url = redirected_to.as_ref().unwrap_or(&feed.feed_url);
+        let parsed = match parse_feed(&fetched.bytes, canonical_url, fetched.fetched_at) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return self
+                    .record_parse_failure(feed, base_interval, err, now)
+                    .await;
+            }
+        };
+
+        self.store
+            .update_feed_metadata(
+                feed.id,
+                &parsed.title,
+                parsed.site_url.as_ref(),
+                fetched.fetched_at,
+            )
+            .await?;
+
+        let new_entries: Vec<_> = parsed
+            .entries
+            .into_iter()
+            .map(|entry| entry.into_new_entry(feed.id))
+            .collect();
+        let inserted_ids = self.store.ingest_entries(&new_entries).await?;
+        let entries_added = inserted_ids.len();
+
+        let mut full_text_extracted = 0usize;
+        if feed.fetch_full_text {
+            for entry_id in inserted_ids {
+                // Best-effort auto-extraction: individual article errors must not fail the feed poll.
+                if self.fetch_entry_full_text(entry_id).await.is_ok() {
+                    full_text_extracted = full_text_extracted.saturating_add(1);
+                }
+            }
+        }
+
+        let next_poll_at = compute_next_poll_at(
+            fetched.fetched_at,
+            base_interval,
+            0,
+            None,
+            fetched.cache_max_age,
+        );
+        self.store
+            .record_poll_success(
+                feed.id,
+                &PollSuccess {
+                    etag: fetched.etag,
+                    last_modified: fetched.last_modified,
+                    fetched_at: fetched.fetched_at,
+                    next_poll_at,
+                },
+            )
+            .await?;
+
+        Ok(RefreshOutcome {
+            feed_id: feed.id,
+            status: RefreshStatus::Updated {
+                entries_added,
+                full_text_extracted,
+                redirected_to,
+            },
+        })
+    }
+
+    async fn apply_permanent_redirect(
+        &self,
+        feed: &Feed,
+        permanent_redirect: Option<FeedUrl>,
+        now: UnixMillis,
+    ) -> Result<Option<FeedUrl>, RefreshFeedError> {
+        let Some(new_url) = permanent_redirect.filter(|u| u != &feed.feed_url) else {
+            return Ok(None);
+        };
+        match self
+            .store
+            .update_feed_url_on_redirect(feed.id, &new_url, now)
+            .await
+        {
+            Ok(()) => Ok(Some(new_url)),
+            // If another feed already holds the destination URL, keep fetching without aborting.
+            Err(UpdateFeedUrlError::UrlAlreadyInUse { .. }) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn record_parse_failure(
+        &self,
+        feed: &Feed,
+        base_interval: Duration,
+        err: ParseFeedError,
+        now: UnixMillis,
+    ) -> Result<RefreshOutcome, RefreshFeedError> {
+        let next_failures = feed.consecutive_failures.saturating_add(1);
+        let next_poll_at = compute_next_poll_at(now, base_interval, next_failures, None, None);
+        let message = err.to_string();
+        self.store
+            .record_poll_failure(feed.id, &message, now, next_poll_at)
+            .await?;
+        Ok(RefreshOutcome {
+            feed_id: feed.id,
+            status: RefreshStatus::Failed {
+                error: message,
+                next_poll_at,
+            },
+        })
+    }
+
+    /// Refreshes all active feeds using bounded concurrency.
+    ///
+    /// # Errors
+    /// Returns [`RefreshAllError`] if listing feeds or persisting a feed refresh fails.
+    pub async fn refresh_all_feeds(
+        self: &Arc<Self>,
+    ) -> Result<Vec<RefreshOutcome>, RefreshAllError> {
+        let feed_ids: Vec<FeedId> = self
+            .store
+            .list_feeds()
+            .await?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        self.refresh_batch(feed_ids).await
+    }
+
+    /// Polls all feeds scheduled at or before `now` using bounded concurrency.
+    ///
+    /// # Errors
+    /// Returns [`RefreshAllError`] if listing due feeds or persisting a feed refresh fails.
+    pub async fn poll_due_feeds(
+        self: &Arc<Self>,
+        now: UnixMillis,
+    ) -> Result<Vec<RefreshOutcome>, RefreshAllError> {
+        let feed_ids: Vec<FeedId> = self
+            .store
+            .list_due_feeds(now, MAX_DUE_BATCH)
+            .await?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        self.refresh_batch(feed_ids).await
+    }
+
+    async fn refresh_batch(
+        self: &Arc<Self>,
+        feed_ids: Vec<FeedId>,
+    ) -> Result<Vec<RefreshOutcome>, RefreshAllError> {
+        if feed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_conc = self.poller_config.max_concurrent_fetches.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_conc));
+        let mut tasks = JoinSet::new();
+
+        for feed_id in feed_ids {
+            let service = Arc::clone(self);
+            let sem = Arc::clone(&semaphore);
+            tasks.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return Ok(None);
+                };
+                service.refresh_feed(feed_id).await.map(Some)
+            });
+        }
+
+        let mut outcomes = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(result) = joined
+                && let Some(outcome) = result?
+            {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Fetches `entry.url`, runs Readability + HTML sanitization, persists the result, and
+    /// refreshes Tantivy full-text search.
+    ///
+    /// # Errors
+    /// Returns [`FetchFullTextError`] if the entry is missing or lacks a URL, fetching or
+    /// Readability extraction fails, or persistence fails.
+    pub async fn fetch_entry_full_text(
+        &self,
+        entry_id: EntryId,
+    ) -> Result<StreamEntry, FetchFullTextError> {
+        let entry = self
+            .store
+            .entry(entry_id)
+            .await?
+            .ok_or(FetchFullTextError::NotFound { entry_id })?;
+        let article_url = entry
+            .url
+            .ok_or(FetchFullTextError::MissingUrl { entry_id })?;
+
+        let page = self.client.fetch_html(&article_url).await?;
+        let extracted = extract_full_article(&page.body, &page.final_url)?;
+        self.store
+            .save_full_text(
+                entry_id,
+                &extracted.html,
+                &extracted.plain_text,
+                UnixMillis::now(),
+            )
+            .await?;
+
+        self.store
+            .entry(entry_id)
+            .await?
+            .ok_or(FetchFullTextError::NotFound { entry_id })
+    }
+
+    /// Runs retention pruning for read entries using the configured [`RetentionPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`PruneError`] if database pruning or Tantivy index deletion fails.
+    pub async fn prune_now(&self, now: UnixMillis) -> Result<PruneStats, PruneError> {
+        self.store.prune_read_entries(self.retention, now).await
+    }
+
+    /// Spawns background polling and hourly retention-pruning tasks that exit cleanly when
+    /// `shutdown` transitions to `true` (or its sender is dropped).
+    #[must_use]
+    pub fn spawn_background_tasks(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let service = Arc::clone(self);
+        let poll_tick_duration = service
+            .poller_config
+            .default_interval
+            .min(POLL_TICK_CAP)
+            .max(Duration::from_millis(50));
+        let prune_duration = service
+            .poller_config
+            .prune_interval
+            .max(Duration::from_millis(50));
+
+        tokio::spawn(async move {
+            let mut poll_ticker = time::interval(poll_tick_duration);
+            poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut prune_ticker = time::interval(prune_duration);
+            prune_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+            // Consume the immediate initial tick so startup returns promptly before polling.
+            poll_ticker.tick().await;
+            prune_ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = poll_ticker.tick() => {
+                        // Background poll errors are logged/retried on the next tick.
+                        drop(service.poll_due_feeds(UnixMillis::now()).await);
+                    }
+                    _ = prune_ticker.tick() => {
+                        // Retention pruning errors are retried on the next scheduled tick.
+                        drop(service.prune_now(UnixMillis::now()).await);
+                    }
+                }
+            }
+        })
+    }
+}

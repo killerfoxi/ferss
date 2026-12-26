@@ -5,8 +5,8 @@ use turso::Value;
 use turso::transaction::TransactionBehavior;
 
 use crate::domain::{
-    Feed, FeedId, FeedUpdate, FeedUrl, FolderId, NewFeed, PollSuccess, SyncEntityType, SyncOp,
-    UnixMillis,
+    ArticleUrl, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId, NewFeed, PollSuccess,
+    SyncEntityType, SyncOp, UnixMillis,
 };
 
 use super::{AppendSyncEventError, RowDecodeError, Store, append_sync_event, opt_text_param, rows};
@@ -455,6 +455,44 @@ impl Store {
             feeds.push(rows::decode_feed(&row)?);
         }
         Ok(feeds)
+    }
+
+    /// Updates a feed's discovered title and homepage URL after a successful feed parse.
+    ///
+    /// Never overwrites `custom_title`, preserving any user-configured display override.
+    /// Preserves an existing `site_url` when the feed temporarily omits a homepage link.
+    ///
+    /// # Errors
+    /// Returns [`RecordPollError`] if the feed is missing or the update fails.
+    pub async fn update_feed_metadata(
+        &self,
+        feed_id: FeedId,
+        title: &FeedTitle,
+        site_url: Option<&ArticleUrl>,
+        now: UnixMillis,
+    ) -> Result<(), RecordPollError> {
+        let conn = self.conn.lock().await;
+        let site_url_val = opt_text_param(site_url.map(AsRef::as_ref));
+        let affected = conn
+            .execute(
+                "UPDATE feeds
+                 SET title = ?1,
+                     site_url = COALESCE(?2, site_url),
+                     updated_at = ?3
+                 WHERE id = ?4 AND deleted_at IS NULL",
+                (
+                    title.as_str(),
+                    site_url_val,
+                    now.as_millis(),
+                    feed_id.to_string(),
+                ),
+            )
+            .await?;
+        drop(conn);
+        if affected == 0 {
+            return Err(RecordPollError::NotFound { feed_id });
+        }
+        Ok(())
     }
 
     /// Records a successful HTTP 200 poll, resetting failure counters and updating validators.
