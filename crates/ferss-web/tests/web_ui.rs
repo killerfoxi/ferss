@@ -101,6 +101,7 @@ async fn test_state(page_size: u32) -> Arc<WebState> {
         WebConfig {
             session_gap: Duration::from_mins(30),
             page_size,
+            auth: None,
         },
     ))
 }

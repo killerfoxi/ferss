@@ -9,6 +9,20 @@ name = "ferss"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+color-eyre = { version = "0.6.5", default-features = false, features = ["track-caller"] }
+ferss-core = { version = "0.1.0", path = "../ferss-core" }
+ferss-web = { version = "0.1.0", path = "../ferss-web" }
+serde = { version = "1.0.230", default-features = false, features = ["derive"] }
+thiserror = { version = "2.0.24", default-features = false }
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = { version = "3.27.0", default-features = false }
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }

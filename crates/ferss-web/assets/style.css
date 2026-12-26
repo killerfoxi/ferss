@@ -1533,6 +1533,61 @@ kbd {
   gap: 8px;
 }
 
+/* Auth / Sign-in page and logout control */
+.logout-form {
+  display: inline-flex;
+  margin: 0;
+}
+
+.auth-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  background: var(--bg-subtle);
+  padding: 24px;
+}
+
+.auth-card {
+  max-width: 380px;
+  width: 100%;
+  padding: 30px 26px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.auth-brand h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.auth-subtitle {
+  margin: 0 0 18px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.auth-card .form-error {
+  margin-bottom: 12px;
+}
+
+.auth-submit {
+  width: 100%;
+  margin-top: 4px;
+  height: 34px;
+}
+
 /* Mobile / Android responsive breakpoint */
 @media (max-width: 800px) {
   .sidebar {

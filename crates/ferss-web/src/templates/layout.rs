@@ -55,13 +55,20 @@ pub struct PageContext<'a> {
     pub search_query: &'a str,
     /// Stream-specific toolbar controls, if on a stream view.
     pub stream_controls: Option<StreamControls>,
+    /// Optional per-session CSRF token emitted when authentication is active.
+    pub csrf_token: Option<&'a str>,
 }
 
-fn document_head(title: &str) -> Html {
+/// Renders the shared `<head>` block including theme initialization and optional CSRF metadata.
+#[must_use]
+pub fn document_head(title: &str, csrf_token: Option<&str>) -> Html {
     html! {
         head {
             meta charset="utf-8";
             meta name="viewport" content="width=device-width, initial-scale=1";
+            @if let Some(token) = csrf_token {
+                meta name="csrf-token" content=(token);
+            }
             title { (title) " — ferss" }
             // XSS-SAFETY: `THEME_INIT_SCRIPT` is a compile-time constant inline theme bootstrap.
             script { (Html::from_already_escaped_const(THEME_INIT_SCRIPT)) }
@@ -81,7 +88,7 @@ pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
-            (document_head(ctx.title))
+            (document_head(ctx.title, ctx.csrf_token))
             body {
                 div.app-shell {
                     (topbar(ctx, active_refresh_feed.as_deref()))
@@ -109,7 +116,7 @@ pub fn error_page(status: u16, heading: &str, message: &str) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
-            (document_head(&title))
+            (document_head(&title, None))
             body.error-body {
                 main.error-card role="alert" {
                     p.error-code { (status) }
@@ -187,6 +194,12 @@ fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
                     aria-label="Keyboard shortcuts"
                 {
                     "?"
+                }
+                @if let Some(token) = ctx.csrf_token {
+                    form.logout-form action="/logout" method="post" {
+                        input type="hidden" name="_csrf" value=(token);
+                        button #btn-logout.btn type="submit" title="Sign out" { "Sign out" }
+                    }
                 }
             }
         }

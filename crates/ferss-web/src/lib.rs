@@ -1,5 +1,6 @@
 //! Web server and Google Reader UI for `ferss`.
 
+pub mod auth;
 mod error;
 mod routes;
 mod templates;
@@ -8,21 +9,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::middleware;
 use axum::routing::{delete, get, patch, post};
 use ferss_core::{ReaderService, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+pub use auth::{
+    AuthConfig, HashPasswordError, ParsePasswordHashError, PasswordHash, RequestAuth,
+    hash_password, verify_password,
+};
 pub use error::{ApiError, PageError, WebError};
 
-/// Configuration controlling web UI session semantics and stream pagination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Configuration controlling web UI session semantics, stream pagination, and optional auth.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebConfig {
     /// Inactivity gap after which `last_visit_at` advances for "New since last visit" markers.
     pub session_gap: Duration,
     /// Number of entries returned per stream page.
     pub page_size: u32,
+    /// Optional single-user authentication configuration (`None` disables auth for localhost use).
+    pub auth: Option<AuthConfig>,
 }
 
 impl Default for WebConfig {
@@ -30,6 +38,7 @@ impl Default for WebConfig {
         Self {
             session_gap: Duration::from_mins(30),
             page_size: 50,
+            auth: None,
         }
     }
 }
@@ -39,13 +48,18 @@ impl Default for WebConfig {
 pub struct WebState {
     service: Arc<ReaderService>,
     config: WebConfig,
+    sessions: auth::SessionStore,
 }
 
 impl WebState {
     /// Constructs a new [`WebState`] from a shared [`ReaderService`] and [`WebConfig`].
     #[must_use]
-    pub const fn new(service: Arc<ReaderService>, config: WebConfig) -> Self {
-        Self { service, config }
+    pub fn new(service: Arc<ReaderService>, config: WebConfig) -> Self {
+        Self {
+            service,
+            config,
+            sessions: auth::SessionStore::new(),
+        }
     }
 
     /// Returns a borrowed handle to the [`ReaderService`].
@@ -71,6 +85,12 @@ impl WebState {
     pub const fn config(&self) -> &WebConfig {
         &self.config
     }
+
+    /// Returns the in-memory session store used when authentication is enabled.
+    #[must_use]
+    pub const fn sessions(&self) -> &auth::SessionStore {
+        &self.sessions
+    }
 }
 
 /// Error returned when the Axum HTTP server exits unexpectedly.
@@ -84,6 +104,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         // Static assets embedded into the binary
         .route("/assets/style.css", get(routes::assets::stylesheet))
         .route("/assets/app.js", get(routes::assets::script))
+        // Authentication
+        .route("/login", get(routes::auth::login_page))
+        .route("/login", post(routes::auth::login_submit))
+        .route("/logout", post(routes::auth::logout))
         // HTML pages
         .route("/", get(routes::pages::overview))
         .route("/stream/all", get(routes::pages::stream_all))
@@ -111,6 +135,10 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(routes::api::mark_all_read),
         )
         .route("/api/session/clear-new", post(routes::api::clear_new))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_auth,
+        ))
         .with_state(state)
 }
 

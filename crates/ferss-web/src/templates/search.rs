@@ -3,9 +3,10 @@
 use ferss_core::{ReadFilter, SearchHit, SidebarSummary, UnixMillis};
 use maud::{Html, html};
 
-use super::{RawHtml, entry_display_title, entry_header, filter_param, format_relative_time};
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+use super::{
+    RawHtml, entry_display_title, entry_header, filter_param, format_relative_time,
+    percent_encode_query,
+};
 
 /// Parameters for rendering the search page.
 #[derive(Debug)]
@@ -53,7 +54,7 @@ pub fn render(page: &SearchPage<'_>) -> Html {
                         }
                     }
                     @if page.filter == ReadFilter::UnreadOnly {
-                        a.btn href=(format!("/search?q={}&scope={}&filter={}", url_encode_query(trimmed_query), page.scope_spec, filter_param(ReadFilter::All))) {
+                        a.btn href=(format!("/search?q={}&scope={}&filter={}", percent_encode_query(trimmed_query), page.scope_spec, filter_param(ReadFilter::All))) {
                             "Search all entries"
                         }
                     }
@@ -162,24 +163,4 @@ fn render_hit(hit: &SearchHit, now: UnixMillis) -> Html {
             }
         }
     }
-}
-
-fn url_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            b' ' => out.push('+'),
-            other => {
-                out.push('%');
-                let hi = HEX_DIGITS[usize::from(other >> 4)];
-                let lo = HEX_DIGITS[usize::from(other & 0x0f)];
-                out.push(char::from(hi));
-                out.push(char::from(lo));
-            }
-        }
-    }
-    out
 }

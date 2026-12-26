@@ -1,6 +1,7 @@
 //! Server-rendered Maud HTML templates and shared view formatting helpers.
 
 pub mod layout;
+pub mod login;
 pub mod overview;
 pub mod search;
 pub mod stream;
@@ -226,4 +227,21 @@ pub fn entry_display_title(title: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+/// Percent-encodes a query-parameter value using RFC 3986 unreserved characters.
+#[must_use]
+pub fn percent_encode_query(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    out
 }

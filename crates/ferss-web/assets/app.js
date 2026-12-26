@@ -21,6 +21,7 @@
 
   const qs = (sel, root = document) => root.querySelector(sel);
   const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const CSRF_TOKEN = qs('meta[name="csrf-token"]')?.getAttribute("content") || "";
 
   /* Ephemeral per-entry state for Full Text toggle & in-flight deduplication */
   const entryBodyCache = new WeakMap();
@@ -44,6 +45,7 @@
   async function api(url, options = {}) {
     const headers = Object.assign(
       { Accept: "application/json" },
+      CSRF_TOKEN ? { "X-CSRF-Token": CSRF_TOKEN } : {},
       options.body ? { "Content-Type": "application/json" } : {},
       options.headers || {}
     );
@@ -726,10 +728,13 @@
         fetch("/api/entries/read", {
           method: "POST",
           keepalive: true,
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-          },
+          headers: Object.assign(
+            {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+            },
+            CSRF_TOKEN ? { "X-CSRF-Token": CSRF_TOKEN } : {}
+          ),
           body: JSON.stringify({ entry_ids: ids, is_read: true }),
         }).catch(() => {});
       } catch (_) {}

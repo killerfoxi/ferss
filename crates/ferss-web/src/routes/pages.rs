@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::response::Html;
 use ferss_core::{
@@ -11,6 +12,7 @@ use ferss_core::{
 use serde::Deserialize;
 
 use crate::WebState;
+use crate::auth::RequestAuth;
 use crate::error::{PageError, WebError};
 use crate::templates::layout::{self, ActiveNav, PageContext, StreamControls};
 use crate::templates::{overview, scope_spec, search as search_tpl, stream};
@@ -25,7 +27,10 @@ const SEARCH_LIMIT: u32 = 50;
 ///
 /// # Errors
 /// Returns [`PageError`] if updating the session watermark or loading overview counts fails.
-pub async fn overview(State(state): State<Arc<WebState>>) -> Result<Html<String>, PageError> {
+pub async fn overview(
+    State(state): State<Arc<WebState>>,
+    Extension(auth): Extension<RequestAuth>,
+) -> Result<Html<String>, PageError> {
     let (now, summary) = page_prelude(&state).await?;
     let ctx = PageContext {
         title: "Home",
@@ -33,6 +38,7 @@ pub async fn overview(State(state): State<Arc<WebState>>) -> Result<Html<String>
         summary: &summary,
         search_query: "",
         stream_controls: None,
+        csrf_token: auth.csrf_token(),
     };
     let content = overview::render(&summary, now);
     Ok(Html(layout::page_shell(&ctx, &content).into_string()))
@@ -44,6 +50,7 @@ pub async fn overview(State(state): State<Arc<WebState>>) -> Result<Html<String>
 /// Returns [`PageError`] if updating session state or querying entries fails.
 pub async fn stream_all(
     State(state): State<Arc<WebState>>,
+    Extension(auth): Extension<RequestAuth>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
     let options = NormalizedStreamOptions::from(params);
@@ -63,6 +70,7 @@ pub async fn stream_all(
             sort: options.sort,
             refresh_feed_id: None,
         }),
+        csrf_token: auth.csrf_token(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::All {
@@ -85,6 +93,7 @@ pub async fn stream_all(
 /// Returns [`PageError`] if `id` is invalid, the folder is missing, or querying fails.
 pub async fn stream_folder(
     State(state): State<Arc<WebState>>,
+    Extension(auth): Extension<RequestAuth>,
     Path(raw_id): Path<String>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
@@ -112,6 +121,7 @@ pub async fn stream_folder(
             sort: options.sort,
             refresh_feed_id: None,
         }),
+        csrf_token: auth.csrf_token(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::Folder {
@@ -135,6 +145,7 @@ pub async fn stream_folder(
 /// Returns [`PageError`] if `id` is invalid, the feed is missing, or querying fails.
 pub async fn stream_feed(
     State(state): State<Arc<WebState>>,
+    Extension(auth): Extension<RequestAuth>,
     Path(raw_id): Path<String>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
@@ -164,6 +175,7 @@ pub async fn stream_feed(
             sort: options.sort,
             refresh_feed_id: Some(feed_id),
         }),
+        csrf_token: auth.csrf_token(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::Feed {
@@ -199,6 +211,7 @@ pub struct SearchParams {
 /// Returns [`PageError`] if the scope is malformed or database/search execution fails.
 pub async fn search(
     State(state): State<Arc<WebState>>,
+    Extension(auth): Extension<RequestAuth>,
     Query(params): Query<SearchParams>,
 ) -> Result<Html<String>, PageError> {
     let (now, summary) = page_prelude(&state).await?;
@@ -226,6 +239,7 @@ pub async fn search(
         summary: &summary,
         search_query: raw_query.trim(),
         stream_controls: None,
+        csrf_token: auth.csrf_token(),
     };
     let content = search_tpl::render(&search_tpl::SearchPage {
         query: &raw_query,
