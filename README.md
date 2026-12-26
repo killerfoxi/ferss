@@ -1,0 +1,138 @@
+<p align="center">
+  <img src="crates/ferss-web/assets/logo.svg" alt="ferss logo" width="128" height="128">
+</p>
+
+<h1 align="center">ferss</h1>
+
+<p align="center">A fast, local-first Google Reader replica in Rust, powered by pure-Rust <code>turso</code> and <code>tantivy</code>.</p>
+
+`ferss` is a single-binary feed reader that focuses on speed, clean reading, and keyboard navigation. It stores subscriptions, entries, and read state locally in an embedded `turso` database and indexes full text with an embedded `tantivy` engine. The web interface runs on `axum` with server-rendered `maud` HTML templates and lightweight embedded JavaScript, so it needs no Node or npm build pipeline.
+
+## Capabilities
+
+Paste any website URL into `ferss` to subscribe. It discovers RSS 2.0, Atom 1.0, and JSON Feeds automatically, and it resolves common URLs for YouTube channels and playlists, Reddit subreddits and users, and GitHub repositories. When a site exposes more than one feed, `ferss` prompts you to choose which feeds to add.
+
+The interface keeps dense feed reading predictable. A Home Overview shows unread counts, entries fetched since your last visit, and feed fetch health. A collapsible sidebar organizes feeds into folders with unread badges, while stream views switch between Expanded cards and compact List rows with newest/oldest sorting, unread/all filters, and light or dark themes.
+
+All feed HTML passes through strict sanitization that strips scripts, forms, event handlers, unsafe URL schemes, and tracking pixels. Images load directly with `no-referrer` and lazy loading. You can run on-demand Readability-style full-article extraction for any entry, or turn on automatic extraction per feed.
+
+A background poller refreshes feeds with conditional HTTP headers (`ETag`, `Last-Modified`, and `Retry-After`) and applies exponential backoff on repeated failures. An hourly retention pruner removes old read entries while keeping unread entries safe, and it records pruned entry identifiers so feeds do not re-insert them. Every state change also appends to a local `sync_events` log keyed by deterministic entry identifiers to support future multi-device sync without schema changes.
+
+## Quick Start
+
+Use `devenv shell` so the pinned Rust toolchain is active. Start the server and background poller with Cargo:
+
+```sh
+devenv shell -- cargo run --bin ferss -- serve
+```
+
+To build an optimized binary instead, run:
+
+```sh
+devenv shell -- cargo build --release --bin ferss
+```
+
+Open `http://127.0.0.1:8080` in your browser. Press `a` to subscribe to a feed, or press `?` to open the keyboard shortcut overlay.
+
+## CLI Usage
+
+The `ferss` binary provides five subcommands. The `serve`, `add`, `refresh`, and `search` subcommands also accept `--data-dir <PATH>` and `--config <PATH>` to override the default XDG locations.
+
+```sh
+# Start the web server, background poller, and retention pruner
+ferss serve [--bind <IP>] [--port <PORT>] [--data-dir <PATH>] [--config <PATH>]
+
+# Discover and subscribe to a feed from a website or direct feed URL
+ferss add <URL> [--folder <NAME>] [--full-text] [--pick <INDEX>] [--data-dir <PATH>] [--config <PATH>]
+
+# Refresh one feed (by feed ID or URL), or refresh all feeds when omitted
+ferss refresh [TARGET] [--data-dir <PATH>] [--config <PATH>]
+
+# Query the embedded Tantivy full-text search index
+ferss search <QUERY> [--limit <N>] [--unread] [--data-dir <PATH>] [--config <PATH>]
+
+# Read a password from stdin and print an Argon2id PHC hash for config.toml
+ferss hash-password
+```
+
+In `ferss add`, use `--full-text` to extract full article bodies on future polls, and use `--pick <INDEX>` (1-based) to select a candidate when a URL yields multiple feeds. In `ferss search`, `--limit` defaults to `20`.
+
+## Configuration and Remote Access
+
+By default, `ferss` reads its configuration from `$XDG_CONFIG_HOME/ferss/config.toml` (falling back to `~/.config/ferss/config.toml`) and stores `ferss.db` and the `fts/` search index in `$XDG_DATA_HOME/ferss` (falling back to `~/.local/share/ferss`). If the default config file does not exist, `ferss` uses built-in defaults. If you pass an explicit `--config` or `FERSS_CONFIG` path that does not exist, startup fails.
+
+Settings resolve in strict precedence order: CLI flags override `FERSS_*` environment variables, which override `config.toml`, which override built-in defaults. The supported environment variables are `FERSS_BIND`, `FERSS_PORT`, `FERSS_DATA_DIR`, `FERSS_CONFIG`, and `FERSS_PASSWORD_HASH`.
+
+The example below lists every supported `config.toml` section and its default value. Unknown keys are rejected, and all three `[poller]` values must be at least `1`.
+
+```toml
+[server]
+bind = "127.0.0.1"
+port = 8080
+
+[auth]
+# Optional; set an Argon2id PHC hash before binding to LAN or Tailscale
+# password_hash = "$argon2id$..."
+
+[poller]
+default_interval_minutes = 30
+max_concurrent_fetches = 6
+request_timeout_seconds = 15
+
+[retention]
+max_read_age_days = 90
+max_read_per_feed = 500
+
+[session]
+new_since_gap_minutes = 30
+```
+
+By default, `server.bind` is loopback (`127.0.0.1`) with no password hash, so `ferss` runs without a login prompt. Before you expose `ferss` over Tailscale or a local network, generate a hash with `ferss hash-password` and set `[auth] password_hash` in `config.toml` (or export `FERSS_PASSWORD_HASH`). With authentication active, all routes except `/login` and static assets require an `HttpOnly`, `SameSite=Lax` session cookie, and state-changing requests validate a CSRF token. If you bind to a non-loopback address without a password hash, `ferss` logs a startup warning.
+
+## Keyboard Shortcuts
+
+Shortcuts suspend automatically while focus is inside an input, textarea, or select element.
+
+| Key | Action |
+| --- | --- |
+| `j` | Next entry (expands in List view, marks read) |
+| `k` | Previous entry (expands in List view, marks read) |
+| `Space` | Scroll down within active entry; at bottom, advance |
+| `Shift+Space` | Scroll up within active entry; at top, go previous |
+| `n` / `p` | Scan next / previous headline without expanding |
+| `o` / `Enter` | Expand / collapse active entry in List view |
+| `m` | Toggle active entry Read / Unread (Keep Unread) |
+| `v` | Open active entry's original URL in a new tab |
+| `f` | Fetch / toggle full-article Readability extraction |
+| `Shift+A` | Mark all entries in current view as read (Undo) |
+| `r` | Refresh current feed (or all feeds) |
+| `1` / `2` | Switch to Expanded view / List view |
+| `u` | Toggle left sidebar visibility |
+| `a` | Open Subscribe modal |
+| `/` | Focus full-text search input |
+| `g` then `h` | Go to Home Overview |
+| `g` then `a` | Go to All Items |
+| `?` | Toggle keyboard shortcuts overlay |
+| `Esc` | Close active modal or blur search input |
+
+## Architecture
+
+The workspace splits into three crates with clear boundaries so the core stays reusable outside the desktop web server. [`crates/ferss-core`](crates/ferss-core) owns domain newtypes, the `turso` database and migrations, the `tantivy` full-text index, URL-to-feed discovery, HTTP fetching and feed parsing, HTML sanitization and Readability extraction, the background poller and retention pruner, and application services that emit `sync_events`. [`crates/ferss-web`](crates/ferss-web) provides the `axum` router, `maud` HTML templates, optional Argon2id authentication and CSRF checks, and embedded CSS, SVG, and vanilla JS assets. [`crates/ferss-cli`](crates/ferss-cli) is a thin binary layer that parses CLI arguments, resolves XDG paths and layered configuration, and runs the server or one-shot commands.
+
+See [`SPEC.md`](SPEC.md) for the full design specification, database schema, and the v2 roadmap for desktop-to-Android sync and Android packaging.
+
+## Development
+
+The repository defines its standard verification suite in [`devenv.nix`](devenv.nix). Run `devenv test`, or run each check explicitly inside `devenv shell`:
+
+```sh
+devenv shell -- cargo fmt --check
+devenv shell -- cargo clippy --all-targets --all-features -- -D warnings
+devenv shell -- cargo test --workspace
+```
+
+Follow [`AGENTS.md`](AGENTS.md) for repository conventions, Rust edition 2024 standards, and `jj` commit guidelines.
+
+## License
+
+`ferss` is licensed under the MIT License.
