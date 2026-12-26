@@ -1,0 +1,511 @@
+//! Core domain entities, query descriptors, and sync event representations.
+
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use super::ids::{DeviceId, EntryId, EntryUid, EventId, FeedId, FolderId};
+use super::text::{FeedTitle, FolderName, SanitizedHtml};
+use super::time::{HlcTimestamp, UnixMillis};
+use super::urls::{ArticleUrl, FeedUrl};
+
+/// A user-defined folder grouping feeds in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// Unique folder identifier.
+    pub id: FolderId,
+    /// Display name.
+    pub name: FolderName,
+    /// Explicit ordering index.
+    pub sort_order: i64,
+    /// Creation timestamp.
+    pub created_at: UnixMillis,
+    /// Last modification timestamp.
+    pub updated_at: UnixMillis,
+}
+
+/// A subscribed RSS, Atom, or JSON feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Feed {
+    /// Unique feed identifier.
+    pub id: FeedId,
+    /// Canonical feed URL.
+    pub feed_url: FeedUrl,
+    /// Optional website homepage URL.
+    pub site_url: Option<ArticleUrl>,
+    /// Title discovered from the feed itself.
+    pub title: FeedTitle,
+    /// Optional user-configured display title override.
+    pub custom_title: Option<FeedTitle>,
+    /// Folder containing this feed, or `None` if uncategorized.
+    pub folder_id: Option<FolderId>,
+    /// Last HTTP `ETag` for conditional GET.
+    pub etag: Option<String>,
+    /// Last HTTP `Last-Modified` header for conditional GET.
+    pub last_modified: Option<String>,
+    /// Whether newly fetched entries automatically run Readability extraction.
+    pub fetch_full_text: bool,
+    /// Optional per-feed polling interval override in seconds.
+    pub poll_interval_secs: Option<u64>,
+    /// Scheduled timestamp of the next background poll.
+    pub next_poll_at: UnixMillis,
+    /// Timestamp of the last fetch attempt.
+    pub last_fetched_at: Option<UnixMillis>,
+    /// Timestamp of the last successful HTTP 200/304 poll.
+    pub last_success_at: Option<UnixMillis>,
+    /// Count of consecutive fetch failures driving exponential backoff.
+    pub consecutive_failures: u32,
+    /// Most recent fetch error message, if failing.
+    pub last_error: Option<String>,
+    /// Creation timestamp.
+    pub created_at: UnixMillis,
+    /// Last update timestamp.
+    pub updated_at: UnixMillis,
+}
+
+impl Feed {
+    /// Returns the user's custom title if set, otherwise the discovered feed title.
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        self.custom_title
+            .as_ref()
+            .map_or_else(|| self.title.as_str(), FeedTitle::as_str)
+    }
+}
+
+/// Input payload for subscribing to a new feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFeed {
+    /// Canonical feed URL.
+    pub feed_url: FeedUrl,
+    /// Optional site homepage URL.
+    pub site_url: Option<ArticleUrl>,
+    /// Feed title.
+    pub title: FeedTitle,
+    /// Optional initial folder assignment.
+    pub folder_id: Option<FolderId>,
+    /// Whether to auto-extract full article text on ingest.
+    pub fetch_full_text: bool,
+}
+
+/// Editable user settings for an existing feed subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedUpdate {
+    /// Optional custom display title override (`None` clears the override).
+    pub custom_title: Option<FeedTitle>,
+    /// Optional folder assignment (`None` moves the feed to Uncategorized).
+    pub folder_id: Option<FolderId>,
+    /// Whether newly fetched entries automatically run Readability extraction.
+    pub fetch_full_text: bool,
+}
+
+/// HTTP caching metadata captured on a successful feed poll (200 or 304).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollSuccess {
+    /// Updated `ETag` header, if sent by the server.
+    pub etag: Option<String>,
+    /// Updated `Last-Modified` header, if sent by the server.
+    pub last_modified: Option<String>,
+    /// Timestamp when the poll completed.
+    pub fetched_at: UnixMillis,
+    /// Scheduled timestamp for the next poll.
+    pub next_poll_at: UnixMillis,
+}
+
+/// Input payload for inserting a freshly parsed feed entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEntry {
+    /// Deterministic cross-device entry identifier.
+    pub entry_uid: EntryUid,
+    /// Parent feed identifier.
+    pub feed_id: FeedId,
+    /// Raw guid/id string from the feed, if present.
+    pub guid: Option<String>,
+    /// Canonical article link, if present.
+    pub url: Option<ArticleUrl>,
+    /// Entry title (may be empty if the feed omitted one).
+    pub title: String,
+    /// Author name, if present.
+    pub author: Option<String>,
+    /// Sanitized summary HTML.
+    pub summary_html: Option<SanitizedHtml>,
+    /// Sanitized main body HTML from the feed.
+    pub content_html: Option<SanitizedHtml>,
+    /// Sanitized Readability full-text HTML, if already extracted.
+    pub full_text_html: Option<SanitizedHtml>,
+    /// Stripped plain text for full-text search and list snippets.
+    pub plain_text: String,
+    /// Publication timestamp (or fallback fetch timestamp).
+    pub published_at: UnixMillis,
+    /// Ingestion timestamp.
+    pub fetched_at: UnixMillis,
+}
+
+/// Read state of a stored entry, guaranteeing `read_at` is present if and only if read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReadState {
+    /// Entry has not been read yet.
+    Unread,
+    /// Entry was marked read at the recorded timestamp.
+    Read {
+        /// Timestamp when the entry was marked read.
+        read_at: UnixMillis,
+    },
+}
+
+impl ReadState {
+    /// Returns `true` when the entry has been marked read.
+    #[must_use]
+    pub const fn is_read(self) -> bool {
+        matches!(self, Self::Read { .. })
+    }
+
+    /// Returns the timestamp when the entry was marked read, if read.
+    #[must_use]
+    pub const fn read_at(self) -> Option<UnixMillis> {
+        match self {
+            Self::Unread => None,
+            Self::Read { read_at } => Some(read_at),
+        }
+    }
+}
+
+/// A stored entry hydrated with feed metadata and session "new" indicator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamEntry {
+    /// Local entry ID.
+    pub id: EntryId,
+    /// Cross-device canonical entry UID.
+    pub entry_uid: EntryUid,
+    /// Parent feed ID.
+    pub feed_id: FeedId,
+    /// Effective display title of the parent feed.
+    pub feed_title: FeedTitle,
+    /// Raw feed guid/id.
+    pub guid: Option<String>,
+    /// Canonical article URL.
+    pub url: Option<ArticleUrl>,
+    /// Entry title.
+    pub title: String,
+    /// Optional author.
+    pub author: Option<String>,
+    /// Sanitized summary HTML.
+    pub summary_html: Option<SanitizedHtml>,
+    /// Sanitized feed content HTML.
+    pub content_html: Option<SanitizedHtml>,
+    /// Sanitized on-demand Readability full-text HTML.
+    pub full_text_html: Option<SanitizedHtml>,
+    /// Plain-text body for snippets & search.
+    pub plain_text: String,
+    /// Published timestamp.
+    pub published_at: UnixMillis,
+    /// First-seen ingestion timestamp.
+    pub fetched_at: UnixMillis,
+    /// Read/unread state and read timestamp.
+    pub read_state: ReadState,
+    /// `true` when `!read_state.is_read() && fetched_at > last_visit_at`.
+    pub is_new: bool,
+    /// Last modification timestamp.
+    pub updated_at: UnixMillis,
+}
+
+impl StreamEntry {
+    /// Selects the richest available sanitized HTML body (`full_text` > `content` > `summary`).
+    #[must_use]
+    pub fn preferred_body_html(&self) -> Option<&SanitizedHtml> {
+        self.full_text_html
+            .as_ref()
+            .or(self.content_html.as_ref())
+            .or(self.summary_html.as_ref())
+    }
+}
+
+/// Feed paired with live unread/new entry counts for the sidebar and Home Overview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedOverview {
+    /// Subscribed feed metadata.
+    pub feed: Feed,
+    /// Count of unread entries in this feed.
+    pub unread_count: u64,
+    /// Count of unread entries fetched since `last_visit_at`.
+    pub new_count: u64,
+    /// Total stored entries in this feed.
+    pub total_count: u64,
+}
+
+/// Folder paired with aggregated counts and its member feeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderOverview {
+    /// Folder metadata.
+    pub folder: Folder,
+    /// Sum of unread counts across feeds in this folder.
+    pub unread_count: u64,
+    /// Sum of new counts across feeds in this folder.
+    pub new_count: u64,
+    /// Member feeds in display order.
+    pub feeds: Vec<FeedOverview>,
+}
+
+/// Complete navigation & overview snapshot for the sidebar and Home Overview page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarSummary {
+    /// Total unread entries across all feeds.
+    pub total_unread: u64,
+    /// Total new entries since `last_visit_at` across all feeds.
+    pub total_new: u64,
+    /// Folders with their nested feeds.
+    pub folders: Vec<FolderOverview>,
+    /// Feeds not assigned to any folder.
+    pub uncategorized: Vec<FeedOverview>,
+}
+
+/// Scope of an entry stream or bulk mark-read operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamScope {
+    /// All subscribed feeds.
+    All,
+    /// All feeds belonging to a specific folder.
+    Folder(FolderId),
+    /// A single subscribed feed.
+    Feed(FeedId),
+}
+
+/// Filter for entry read state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadFilter {
+    /// Show only unread entries.
+    #[default]
+    UnreadOnly,
+    /// Show both read and unread entries.
+    All,
+}
+
+/// Ordering for stream entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// Most recently published entries first.
+    #[default]
+    NewestFirst,
+    /// Oldest entries first (useful for serialized blogs/comics).
+    OldestFirst,
+}
+
+/// Display density mode for a stream view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamViewMode {
+    /// Full sanitized entry cards stacked vertically.
+    #[default]
+    Expanded,
+    /// Dense single-line headlines that expand inline.
+    List,
+}
+
+/// Parameters for querying a paginated entry stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamQuery {
+    /// Which feeds to include.
+    pub scope: StreamScope,
+    /// Unread-only vs all entries.
+    pub read_filter: ReadFilter,
+    /// Newest-first vs oldest-first.
+    pub sort: SortOrder,
+    /// Maximum entries to return in one page.
+    pub limit: u32,
+    /// Row offset for pagination.
+    pub offset: u32,
+}
+
+/// A full-text search result with Tantivy BM25 score and highlighted snippet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// Matched entry.
+    pub entry: StreamEntry,
+    /// Relevance score returned by Tantivy FTS.
+    pub score: f64,
+    /// Highlighted snippet for display.
+    pub snippet_html: String,
+}
+
+/// Session-gap watermark tracking what counts as "New since last visit".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWatermark {
+    /// Entries fetched strictly after this timestamp (and still unread) show as "New".
+    pub last_visit_at: UnixMillis,
+    /// Most recent user interaction timestamp.
+    pub last_activity_at: UnixMillis,
+}
+
+/// Retention policy governing background pruning of read entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Maximum age in days for read entries before pruning.
+    pub max_read_age_days: u32,
+    /// Maximum number of read entries retained per feed.
+    pub max_read_per_feed: u32,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_read_age_days: 90,
+            max_read_per_feed: 500,
+        }
+    }
+}
+
+/// Summary statistics returned by a retention pruning pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneStats {
+    /// Number of read entries pruned by age or per-feed cap.
+    pub entries_pruned: u64,
+}
+
+/// High-level entity domain recorded in `sync_events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncEntityType {
+    /// Feed subscription lifecycle & settings.
+    Feed,
+    /// Folder lifecycle & naming.
+    Folder,
+    /// Entry read/unread state transitions.
+    EntryState,
+}
+
+/// Error returned when parsing a [`SyncEntityType`] string fails.
+#[derive(Debug, Error)]
+#[error("unknown sync entity_type '{value}'")]
+pub struct ParseSyncEntityTypeError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl SyncEntityType {
+    /// Returns the canonical database string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Feed => "feed",
+            Self::Folder => "folder",
+            Self::EntryState => "entry_state",
+        }
+    }
+}
+
+impl FromStr for SyncEntityType {
+    type Err = ParseSyncEntityTypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "feed" => Ok(Self::Feed),
+            "folder" => Ok(Self::Folder),
+            "entry_state" => Ok(Self::EntryState),
+            _ => Err(ParseSyncEntityTypeError {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Structured user mutation recorded in the append-only `sync_events` log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SyncOp {
+    /// User subscribed to a feed.
+    Subscribe {
+        /// Canonical feed URL.
+        feed_url: FeedUrl,
+        /// Initial title.
+        title: FeedTitle,
+        /// Optional assigned folder.
+        folder_id: Option<FolderId>,
+    },
+    /// User unsubscribed from a feed (tombstone).
+    Unsubscribe {
+        /// Canonical feed URL.
+        feed_url: FeedUrl,
+    },
+    /// User updated feed display title, folder, or auto full-text setting.
+    UpdateFeed {
+        /// Canonical feed URL.
+        feed_url: FeedUrl,
+        /// Custom title override, if any.
+        custom_title: Option<FeedTitle>,
+        /// Assigned folder, if any.
+        folder_id: Option<FolderId>,
+        /// Auto Readability extraction toggle.
+        fetch_full_text: bool,
+    },
+    /// User created a folder.
+    CreateFolder {
+        /// Folder name.
+        name: FolderName,
+    },
+    /// User renamed a folder.
+    RenameFolder {
+        /// New folder name.
+        name: FolderName,
+    },
+    /// User deleted a folder (tombstone).
+    DeleteFolder,
+    /// User marked a single entry read.
+    MarkRead {
+        /// Deterministic cross-device entry UID.
+        entry_uid: EntryUid,
+        /// Timestamp when marked read.
+        read_at: UnixMillis,
+    },
+    /// User marked a single entry unread ("Keep Unread").
+    MarkUnread {
+        /// Deterministic cross-device entry UID.
+        entry_uid: EntryUid,
+    },
+    /// User marked all entries in a scope read up to a snapshot timestamp.
+    MarkAllReadBefore {
+        /// Scope string (`all`, `folder:<id>`, or `feed:<url>`).
+        scope: String,
+        /// Upper bound on `fetched_at`.
+        fetched_at_lte: UnixMillis,
+        /// Timestamp when marked read.
+        read_at: UnixMillis,
+    },
+}
+
+impl SyncOp {
+    /// Returns the short operation name stored in `sync_events.op`.
+    #[must_use]
+    pub const fn op_name(&self) -> &'static str {
+        match self {
+            Self::Subscribe { .. } => "subscribe",
+            Self::Unsubscribe { .. } => "unsubscribe",
+            Self::UpdateFeed { .. } => "update_feed",
+            Self::CreateFolder { .. } => "create_folder",
+            Self::RenameFolder { .. } => "rename_folder",
+            Self::DeleteFolder => "delete_folder",
+            Self::MarkRead { .. } => "mark_read",
+            Self::MarkUnread { .. } => "mark_unread",
+            Self::MarkAllReadBefore { .. } => "mark_all_read_before",
+        }
+    }
+}
+
+/// An append-only local-first synchronization event persisted in `sync_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncEvent {
+    /// Unique event identifier.
+    pub event_id: EventId,
+    /// Originating device identifier.
+    pub device_id: DeviceId,
+    /// Hybrid Logical Clock timestamp for deterministic LWW ordering.
+    pub hlc_ts: HlcTimestamp,
+    /// Target entity category.
+    pub entity_type: SyncEntityType,
+    /// Cross-device entity key (`feed_url`, `folder_id`, or `entry_uid`).
+    pub entity_id: String,
+    /// Operation payload.
+    pub op: SyncOp,
+    /// Timestamp when acknowledged by a sync peer (`None` while unsynced).
+    pub synced_at: Option<UnixMillis>,
+}

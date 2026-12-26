@@ -1,0 +1,778 @@
+//! Integration tests for Milestone 1: domain identity, `turso` store, Tantivy FTS, and sync log.
+
+use std::time::Duration;
+
+use ferss_core::{
+    ArticleUrl, EntryIdentity, EntryUid, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId,
+    FolderName, NewEntry, NewFeed, PollSuccess, ReadFilter, RetentionPolicy, SanitizedHtml,
+    SearchQuery, SortOrder, Store, StreamQuery, StreamScope, SyncEntityType, SyncOp, UnixMillis,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct EntrySpec<'a> {
+    guid: Option<&'a str>,
+    url: Option<&'a str>,
+    title: &'a str,
+    author: Option<&'a str>,
+    plain_text: &'a str,
+    published_at: i64,
+    fetched_at: i64,
+}
+
+impl<'a> EntrySpec<'a> {
+    const fn simple(guid: &'a str, title: &'a str, plain_text: &'a str, ts: i64) -> Self {
+        Self {
+            guid: Some(guid),
+            url: None,
+            title,
+            author: None,
+            plain_text,
+            published_at: ts,
+            fetched_at: ts,
+        }
+    }
+
+    fn build(
+        self,
+        feed_url: &FeedUrl,
+        feed_id: FeedId,
+    ) -> Result<NewEntry, Box<dyn std::error::Error>> {
+        let article_url = self.url.map(ArticleUrl::parse).transpose()?;
+        let published_at = UnixMillis::from_millis(self.published_at);
+        let identity = EntryIdentity::from_parts(
+            self.guid,
+            article_url.as_ref(),
+            self.title,
+            published_at,
+            self.plain_text,
+        );
+        Ok(NewEntry {
+            entry_uid: EntryUid::derive(feed_url, identity),
+            feed_id,
+            guid: self.guid.map(str::to_owned),
+            url: article_url,
+            title: self.title.to_owned(),
+            author: self.author.map(str::to_owned),
+            summary_html: Some(SanitizedHtml::from_sanitized(format!(
+                "<p>{}</p>",
+                self.plain_text
+            ))),
+            content_html: None,
+            full_text_html: None,
+            plain_text: self.plain_text.to_owned(),
+            published_at,
+            fetched_at: UnixMillis::from_millis(self.fetched_at),
+        })
+    }
+}
+
+async fn subscribe(
+    store: &Store,
+    url: &str,
+    title: &str,
+    folder_id: Option<FolderId>,
+    now: UnixMillis,
+) -> Result<(FeedUrl, Feed), Box<dyn std::error::Error>> {
+    let feed_url = FeedUrl::parse(url)?;
+    let feed = store
+        .subscribe_feed(
+            NewFeed {
+                feed_url: feed_url.clone(),
+                site_url: None,
+                title: FeedTitle::parse(title)?,
+                folder_id,
+                fetch_full_text: false,
+            },
+            now,
+        )
+        .await?;
+    Ok((feed_url, feed))
+}
+
+#[test]
+fn entry_uid_priority_and_url_normalization() -> TestResult {
+    let feed_a = FeedUrl::parse("HTTPS://Example.COM:443/feed.xml#top")?;
+    let feed_b = FeedUrl::parse("https://example.com/feed.xml")?;
+    assert_eq!(feed_a, feed_b);
+    assert_eq!(feed_a.as_str(), "https://example.com/feed.xml");
+
+    let url = ArticleUrl::parse("http://Example.COM:80/posts/1#comments")?;
+    assert_eq!(url.as_str(), "http://example.com/posts/1");
+
+    let guid_id = EntryIdentity::from_parts(
+        Some("  item-42  "),
+        Some(&url),
+        "Title",
+        UnixMillis::from_millis(100),
+        "body",
+    );
+    assert_eq!(guid_id, EntryIdentity::Guid("item-42"));
+
+    let blank_guid_falls_to_url = EntryIdentity::from_parts(
+        Some("   "),
+        Some(&url),
+        "Title",
+        UnixMillis::from_millis(100),
+        "body",
+    );
+    assert_eq!(blank_guid_falls_to_url, EntryIdentity::Url(&url));
+
+    let fallback =
+        EntryIdentity::from_parts(None, None, "Title", UnixMillis::from_millis(100), "body");
+    assert_eq!(
+        fallback,
+        EntryIdentity::ContentFallback {
+            title: "Title",
+            published_at: UnixMillis::from_millis(100),
+            content_prefix: "body",
+        }
+    );
+
+    let uid_guid = EntryUid::derive(&feed_a, guid_id);
+    let uid_url = EntryUid::derive(&feed_b, blank_guid_falls_to_url);
+    let uid_fallback = EntryUid::derive(&feed_b, fallback);
+    assert_ne!(uid_guid, uid_url);
+    assert_ne!(uid_url, uid_fallback);
+    assert_eq!(
+        uid_guid,
+        EntryUid::derive(&feed_b, EntryIdentity::Guid("item-42"))
+    );
+    assert_eq!(uid_guid.as_str().len(), 64);
+
+    assert!(FeedUrl::parse("javascript:alert(1)").is_err());
+    assert!(FeedUrl::parse_user_input("ftp://example.com/feed.xml").is_err());
+    assert_eq!(
+        FeedUrl::parse_user_input("blog.example.com/rss")?.as_str(),
+        "https://blog.example.com/rss"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_persistence_reopen_and_hlc_monotonicity() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let t1 = UnixMillis::from_millis(1_700_000_000_000);
+
+    let (device_id, first_hlc, entry_id) = {
+        let store = Store::open_local(dir.path()).await?;
+        let folder = store.create_folder(FolderName::parse("Tech")?, t1).await?;
+        let (feed_url, feed) = subscribe(
+            &store,
+            "https://rust-lang.org/feed.xml",
+            "Rust Blog",
+            Some(folder.id),
+            t1,
+        )
+        .await?;
+        let entry = EntrySpec {
+            guid: Some("post-1"),
+            url: Some("https://rust-lang.org/post-1"),
+            title: "Announcing Rust",
+            author: Some("Rust Team"),
+            plain_text: "Embedded Tantivy persistence survives reopen.",
+            published_at: t1.as_millis(),
+            fetched_at: t1.as_millis(),
+        }
+        .build(&feed_url, feed.id)?;
+        let ids = store.ingest_entries(&[entry]).await?;
+        let events = store.list_unsynced_events(10).await?;
+        assert_eq!(events.len(), 2);
+        (store.device_id(), events[1].hlc_ts.clone(), ids[0])
+    };
+
+    // Reopen with an earlier wall clock timestamp to confirm persisted HLC seeding.
+    let reopened = Store::open_local(dir.path()).await?;
+    assert_eq!(reopened.device_id(), device_id);
+    reopened
+        .set_entry_read(entry_id, true, UnixMillis::from_millis(1_600_000_000_000))
+        .await?;
+
+    let events = reopened.list_unsynced_events(20).await?;
+    assert_eq!(events.len(), 3);
+    assert!(events[2].hlc_ts > first_hlc);
+
+    assert!(
+        reopened
+            .entry(entry_id)
+            .await?
+            .ok_or("entry missing")?
+            .read_state
+            .is_read()
+    );
+
+    let hits = reopened
+        .search_entries(
+            &SearchQuery::parse("tantivy")?,
+            StreamScope::All,
+            ReadFilter::All,
+            10,
+        )
+        .await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, entry_id);
+    assert!(hits[0].snippet_html.contains("<mark>Tantivy</mark>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_crud_and_soft_delete_unassigns_feeds() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let now = UnixMillis::from_millis(10_000);
+
+    let news = store.create_folder(FolderName::parse("News")?, now).await?;
+    assert!(
+        store
+            .create_folder(FolderName::parse("News")?, now)
+            .await
+            .is_err()
+    );
+    let (_, feed) = subscribe(
+        &store,
+        "https://news.example/rss.xml",
+        "Example News",
+        Some(news.id),
+        now,
+    )
+    .await?;
+
+    store
+        .rename_folder(
+            news.id,
+            FolderName::parse("World News")?,
+            UnixMillis::from_millis(11_000),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .folder(news.id)
+            .await?
+            .as_ref()
+            .map(|f| f.name.as_str()),
+        Some("World News")
+    );
+    assert_eq!(store.list_folders().await?.len(), 1);
+
+    store
+        .delete_folder(news.id, UnixMillis::from_millis(12_000))
+        .await?;
+    assert!(store.folder(news.id).await?.is_none());
+    assert_eq!(store.list_folders().await?, []);
+    assert_eq!(store.feed(feed.id).await?.and_then(|f| f.folder_id), None);
+
+    let folder_ops: Vec<&str> = store
+        .list_unsynced_events(20)
+        .await?
+        .into_iter()
+        .filter(|e| e.entity_type == SyncEntityType::Folder)
+        .map(|e| e.op.op_name())
+        .collect();
+    assert_eq!(
+        folder_ops,
+        vec!["create_folder", "rename_folder", "delete_folder"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn feed_lifecycle_redirect_polling_and_resubscribe() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(1_000);
+    let redirected = FeedUrl::parse("https://new.example/feed.xml")?;
+    let folder = store.create_folder(FolderName::parse("Blogs")?, t0).await?;
+    let (url, feed) = subscribe(
+        &store,
+        "https://old.example/feed.xml",
+        "Old Title",
+        None,
+        t0,
+    )
+    .await?;
+    assert!(
+        subscribe(&store, "https://old.example/feed.xml", "Dup", None, t0)
+            .await
+            .is_err()
+    );
+
+    let updated = store
+        .update_feed(
+            feed.id,
+            FeedUpdate {
+                custom_title: Some(FeedTitle::parse("My Blog")?),
+                folder_id: Some(folder.id),
+                fetch_full_text: true,
+            },
+            UnixMillis::from_millis(2_000),
+        )
+        .await?;
+    assert_eq!(updated.display_title(), "My Blog");
+    assert_eq!(updated.folder_id, Some(folder.id));
+    assert!(updated.fetch_full_text);
+
+    store
+        .update_feed_url_on_redirect(feed.id, &redirected, UnixMillis::from_millis(3_000))
+        .await?;
+    assert!(store.feed_by_url(&url).await?.is_none());
+    assert!(store.feed_by_url(&redirected).await?.is_some());
+
+    assert_eq!(store.list_due_feeds(t0, 10).await?.len(), 1);
+    let ok_poll = PollSuccess {
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_owned()),
+        fetched_at: UnixMillis::from_millis(4_000),
+        next_poll_at: UnixMillis::from_millis(10_000),
+    };
+    store.record_poll_success(feed.id, &ok_poll).await?;
+    assert_eq!(
+        store
+            .list_due_feeds(UnixMillis::from_millis(5_000), 10)
+            .await?,
+        []
+    );
+
+    let not_mod = PollSuccess {
+        etag: None,
+        last_modified: None,
+        fetched_at: UnixMillis::from_millis(10_000),
+        next_poll_at: UnixMillis::from_millis(20_000),
+    };
+    store.record_poll_not_modified(feed.id, &not_mod).await?;
+    let after_304 = store.feed(feed.id).await?.ok_or("feed missing")?;
+    assert_eq!(after_304.etag.as_deref(), Some("\"v1\""));
+    assert_eq!(
+        after_304.last_modified.as_deref(),
+        Some("Mon, 01 Jan 2026 00:00:00 GMT")
+    );
+
+    store
+        .record_poll_failure(
+            feed.id,
+            "HTTP 503",
+            UnixMillis::from_millis(20_000),
+            UnixMillis::from_millis(25_000),
+        )
+        .await?;
+    let failed = store.feed(feed.id).await?.ok_or("feed missing")?;
+    assert_eq!(failed.consecutive_failures, 1);
+    assert_eq!(failed.last_error.as_deref(), Some("HTTP 503"));
+
+    store
+        .unsubscribe_feed(feed.id, UnixMillis::from_millis(30_000))
+        .await?;
+    assert_eq!(store.list_feeds().await?, []);
+    let (_, resub) = subscribe(
+        &store,
+        redirected.as_str(),
+        "Back Again",
+        None,
+        UnixMillis::from_millis(40_000),
+    )
+    .await?;
+    assert_eq!(resub.consecutive_failures, 0);
+    assert_eq!(resub.last_error, None);
+    Ok(())
+}
+
+async fn query_titles(
+    store: &Store,
+    scope: StreamScope,
+    read_filter: ReadFilter,
+    sort: SortOrder,
+    limit: u32,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let entries = store
+        .query_stream(StreamQuery {
+            scope,
+            read_filter,
+            sort,
+            limit,
+            offset: 0,
+        })
+        .await?;
+    Ok(entries.into_iter().map(|e| e.title).collect())
+}
+
+#[tokio::test]
+async fn stream_queries_and_deduplication() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(100);
+    let folder = store
+        .create_folder(FolderName::parse("Reading")?, t0)
+        .await?;
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://a.example/feed",
+        "Feed A",
+        Some(folder.id),
+        t0,
+    )
+    .await?;
+    let (url_b, feed_b) = subscribe(&store, "https://b.example/feed", "Feed B", None, t0).await?;
+
+    let e1 = EntrySpec::simple("1", "First", "one", 1_000).build(&url_a, feed_a.id)?;
+    let e2 = EntrySpec::simple("2", "Second", "two", 2_000).build(&url_a, feed_a.id)?;
+    let e3 = EntrySpec {
+        guid: Some("3"),
+        url: None,
+        title: "Late",
+        author: None,
+        plain_text: "three",
+        published_at: 3_000,
+        fetched_at: 5_000,
+    }
+    .build(&url_a, feed_a.id)?;
+    let e4 = EntrySpec::simple("4", "Other", "four", 2_500).build(&url_b, feed_b.id)?;
+
+    let inserted = store.ingest_entries(&[e1.clone(), e2, e3, e4]).await?;
+    assert_eq!(inserted.len(), 4);
+    assert_eq!(store.ingest_entries(&[e1]).await?, []);
+
+    assert_eq!(
+        query_titles(
+            &store,
+            StreamScope::All,
+            ReadFilter::UnreadOnly,
+            SortOrder::NewestFirst,
+            2
+        )
+        .await?,
+        vec!["Late", "Other"]
+    );
+    assert_eq!(
+        query_titles(
+            &store,
+            StreamScope::Folder(folder.id),
+            ReadFilter::All,
+            SortOrder::OldestFirst,
+            10
+        )
+        .await?,
+        vec!["First", "Second", "Late"]
+    );
+    let page_two = store
+        .query_stream(StreamQuery {
+            scope: StreamScope::All,
+            read_filter: ReadFilter::UnreadOnly,
+            sort: SortOrder::NewestFirst,
+            limit: 2,
+            offset: 2,
+        })
+        .await?;
+    assert_eq!(
+        page_two
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Second", "First"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mark_all_read_boundary_undo_and_batched_sync_events() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(100);
+    let folder = store
+        .create_folder(FolderName::parse("Reading")?, t0)
+        .await?;
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://a.example/feed",
+        "Feed A",
+        Some(folder.id),
+        t0,
+    )
+    .await?;
+
+    let e1 = EntrySpec::simple("1", "First", "one", 1_000).build(&url_a, feed_a.id)?;
+    let e2 = EntrySpec::simple("2", "Second", "two", 2_000).build(&url_a, feed_a.id)?;
+    let e3 = EntrySpec {
+        guid: Some("3"),
+        url: None,
+        title: "Late",
+        author: None,
+        plain_text: "three",
+        published_at: 3_000,
+        fetched_at: 5_000,
+    }
+    .build(&url_a, feed_a.id)?;
+    let inserted = store.ingest_entries(&[e1, e2, e3]).await?;
+
+    let marked = store
+        .mark_all_read(
+            StreamScope::Folder(folder.id),
+            UnixMillis::from_millis(2_500),
+            UnixMillis::from_millis(6_000),
+        )
+        .await?;
+    assert_eq!(marked.len(), 2);
+    assert_eq!(
+        query_titles(
+            &store,
+            StreamScope::Folder(folder.id),
+            ReadFilter::UnreadOnly,
+            SortOrder::NewestFirst,
+            10
+        )
+        .await?,
+        vec!["Late"]
+    );
+
+    store
+        .set_entries_read(&marked, false, UnixMillis::from_millis(6_100))
+        .await?;
+    assert_eq!(
+        query_titles(
+            &store,
+            StreamScope::Folder(folder.id),
+            ReadFilter::UnreadOnly,
+            SortOrder::NewestFirst,
+            10
+        )
+        .await?
+        .len(),
+        3
+    );
+
+    let before_count = store.list_unsynced_events(100).await?.len();
+    store
+        .set_entries_read(
+            &[inserted[0], inserted[1]],
+            true,
+            UnixMillis::from_millis(7_000),
+        )
+        .await?;
+    store
+        .set_entries_read(&[inserted[0]], true, UnixMillis::from_millis(7_100))
+        .await?;
+    let events = store.list_unsynced_events(100).await?;
+    assert_eq!(events.len(), before_count + 2);
+    assert!(events.windows(2).all(|w| w[0].hlc_ts < w[1].hlc_ts));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.op, SyncOp::MarkAllReadBefore { .. }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_watermark_new_markers_and_sidebar_summary() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let gap = Duration::from_mins(30);
+
+    let wm1 = store
+        .touch_session(UnixMillis::from_millis(1_000_000), gap)
+        .await?;
+    assert_eq!(wm1.last_visit_at, UnixMillis::EPOCH);
+    assert_eq!(wm1.last_activity_at, UnixMillis::from_millis(1_000_000));
+
+    let wm2 = store
+        .touch_session(UnixMillis::from_millis(1_030_000), gap)
+        .await?;
+    assert_eq!(wm2.last_activity_at, UnixMillis::from_millis(1_000_000));
+
+    let wm3 = store
+        .touch_session(UnixMillis::from_millis(3_000_000), gap)
+        .await?;
+    assert_eq!(wm3.last_visit_at, UnixMillis::from_millis(1_000_000));
+    assert_eq!(wm3.last_activity_at, UnixMillis::from_millis(3_000_000));
+
+    let t3 = UnixMillis::from_millis(3_000_000);
+    let folder = store.create_folder(FolderName::parse("Dev")?, t3).await?;
+    let (u1, f1) = subscribe(
+        &store,
+        "https://dev.example/feed",
+        "Dev Blog",
+        Some(folder.id),
+        t3,
+    )
+    .await?;
+    let (u2, f2) = subscribe(&store, "https://uncat.example/feed", "Solo", None, t3).await?;
+
+    let inserted = store
+        .ingest_entries(&[
+            EntrySpec::simple("old", "Old", "a", 900_000).build(&u1, f1.id)?,
+            EntrySpec::simple("new", "New", "b", 2_000_000).build(&u1, f1.id)?,
+            EntrySpec::simple("u", "Uncat", "c", 2_500_000).build(&u2, f2.id)?,
+        ])
+        .await?;
+
+    let summary = store.sidebar_summary().await?;
+    assert_eq!(summary.total_unread, 3);
+    assert_eq!(summary.total_new, 2);
+    assert_eq!(summary.folders[0].unread_count, 2);
+    assert_eq!(summary.folders[0].new_count, 1);
+    assert_eq!(summary.uncategorized[0].new_count, 1);
+    assert!(!store.entry(inserted[0]).await?.ok_or("missing")?.is_new);
+    assert!(store.entry(inserted[1]).await?.ok_or("missing")?.is_new);
+
+    store
+        .clear_new_markers(UnixMillis::from_millis(3_100_000))
+        .await?;
+    let after_clear = store.sidebar_summary().await?;
+    assert_eq!(after_clear.total_unread, 3);
+    assert_eq!(after_clear.total_new, 0);
+    assert_eq!(
+        store.session_watermark().await?.last_visit_at,
+        UnixMillis::from_millis(3_100_000)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_ranking_highlighting_filtering_and_full_text_reindex() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let now = UnixMillis::from_millis(10_000);
+    let folder = store
+        .create_folder(FolderName::parse("Systems")?, now)
+        .await?;
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://sys.example/feed",
+        "Systems",
+        Some(folder.id),
+        now,
+    )
+    .await?;
+    let (url_b, feed_b) =
+        subscribe(&store, "https://other.example/feed", "Other", None, now).await?;
+
+    let ids = store
+        .ingest_entries(&[
+            EntrySpec {
+                guid: Some("t"),
+                url: None,
+                title: "Async Runtime Internals",
+                author: Some("Alice"),
+                plain_text: "Deep dive into <script>alert(1)</script> schedulers and async executors.",
+                published_at: 1_000,
+                fetched_at: 1_000,
+            }
+            .build(&url_a, feed_a.id)?,
+            EntrySpec::simple("b", "Weekly Digest", "One mention of async programming.", 2_000)
+                .build(&url_a, feed_a.id)?,
+            EntrySpec::simple("o", "Async Elsewhere", "Excluded by folder scope.", 3_000)
+                .build(&url_b, feed_b.id)?,
+        ])
+        .await?;
+
+    let hits = store
+        .search_entries(
+            &SearchQuery::parse("async")?,
+            StreamScope::Folder(folder.id),
+            ReadFilter::All,
+            10,
+        )
+        .await?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].entry.id, ids[0]);
+    assert!(hits[0].score > hits[1].score);
+    assert!(hits[0].snippet_html.contains("<mark>async</mark>"));
+    assert!(hits[0].snippet_html.contains("&lt;script&gt;"));
+    assert!(!hits[0].snippet_html.contains("<script>"));
+
+    store.set_entry_read(ids[0], true, now).await?;
+    let unread_hits = store
+        .search_entries(
+            &SearchQuery::parse("async")?,
+            StreamScope::Folder(folder.id),
+            ReadFilter::UnreadOnly,
+            10,
+        )
+        .await?;
+    assert_eq!(unread_hits.len(), 1);
+    assert_eq!(unread_hits[0].entry.id, ids[1]);
+
+    store
+        .save_full_text(
+            ids[1],
+            &SanitizedHtml::from_sanitized(
+                "<p>Includes zephyrworkstealing details.</p>".to_owned(),
+            ),
+            "Includes zephyrworkstealing details.",
+            UnixMillis::from_millis(12_000),
+        )
+        .await?;
+    let reindexed = store
+        .search_entries(
+            &SearchQuery::parse("zephyrworkstealing")?,
+            StreamScope::All,
+            ReadFilter::UnreadOnly,
+            10,
+        )
+        .await?;
+    assert_eq!(reindexed.len(), 1);
+    assert_eq!(reindexed[0].entry.id, ids[1]);
+
+    store.unsubscribe_feed(feed_b.id, now).await?;
+    assert_eq!(
+        store
+            .search_entries(
+                &SearchQuery::parse("elsewhere")?,
+                StreamScope::All,
+                ReadFilter::All,
+                10,
+            )
+            .await?,
+        []
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_pruning_preserves_unread_blocks_resurrection_and_cleans_fts() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let day_ms: i64 = 86_400_000;
+    let now = UnixMillis::from_millis(200 * day_ms);
+    let (url, feed) =
+        subscribe(&store, "https://archive.example/feed", "Archive", None, now).await?;
+
+    let old_read = EntrySpec::simple("old-read", "Old Read", "quasar aged", 20 * day_ms)
+        .build(&url, feed.id)?;
+    let r1 = EntrySpec::simple("r1", "Read 1", "quasar one", 180 * day_ms).build(&url, feed.id)?;
+    let ids = store
+        .ingest_entries(&[
+            EntrySpec::simple("old-unread", "Old Unread", "quasar keep", 10 * day_ms)
+                .build(&url, feed.id)?,
+            old_read.clone(),
+            r1.clone(),
+            EntrySpec::simple("r2", "Read 2", "quasar two", 185 * day_ms).build(&url, feed.id)?,
+            EntrySpec::simple("r3", "Read 3", "quasar three", 190 * day_ms).build(&url, feed.id)?,
+        ])
+        .await?;
+    store.set_entries_read(&ids[1..], true, now).await?;
+
+    let stats = store
+        .prune_read_entries(
+            RetentionPolicy {
+                max_read_age_days: 90,
+                max_read_per_feed: 2,
+            },
+            now,
+        )
+        .await?;
+    assert_eq!(stats.entries_pruned, 2);
+    assert!(store.entry(ids[0]).await?.is_some());
+    assert!(store.entry(ids[1]).await?.is_none());
+    assert!(store.entry(ids[2]).await?.is_none());
+    assert!(store.entry(ids[3]).await?.is_some());
+    assert!(store.entry(ids[4]).await?.is_some());
+
+    assert_eq!(store.ingest_entries(&[old_read, r1]).await?, []);
+    let fts_hits = store
+        .search_entries(
+            &SearchQuery::parse("quasar")?,
+            StreamScope::All,
+            ReadFilter::All,
+            10,
+        )
+        .await?;
+    assert_eq!(fts_hits.len(), 3);
+    assert!(
+        fts_hits
+            .iter()
+            .all(|h| h.entry.id != ids[1] && h.entry.id != ids[2])
+    );
+    Ok(())
+}

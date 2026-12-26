@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ferss-core",
+    "crates/ferss-web",
+    "crates/ferss-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
