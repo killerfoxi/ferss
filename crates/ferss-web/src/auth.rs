@@ -406,7 +406,14 @@ pub async fn require_auth(
     }
 
     let path = req.uri().path();
-    let is_public = matches!(path, "/login" | "/assets/style.css" | "/assets/app.js");
+    let is_public = matches!(
+        path,
+        "/login"
+            | "/assets/style.css"
+            | "/assets/app.js"
+            | "/assets/logo.svg"
+            | "/assets/favicon.svg"
+    );
     let session_csrf = extract_session_cookie(req.headers())
         .and_then(|token| state.sessions().validate_session(token));
 

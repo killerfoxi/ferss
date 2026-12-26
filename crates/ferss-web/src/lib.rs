@@ -104,6 +104,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         // Static assets embedded into the binary
         .route("/assets/style.css", get(routes::assets::stylesheet))
         .route("/assets/app.js", get(routes::assets::script))
+        .route("/assets/logo.svg", get(routes::assets::logo))
+        .route("/assets/favicon.svg", get(routes::assets::favicon))
         // Authentication
         .route("/login", get(routes::auth::login_page))
         .route("/login", post(routes::auth::login_submit))

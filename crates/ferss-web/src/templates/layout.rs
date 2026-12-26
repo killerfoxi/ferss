@@ -72,6 +72,7 @@ pub fn document_head(title: &str, csrf_token: Option<&str>) -> Html {
             title { (title) " — ferss" }
             // XSS-SAFETY: `THEME_INIT_SCRIPT` is a compile-time constant inline theme bootstrap.
             script { (Html::from_already_escaped_const(THEME_INIT_SCRIPT)) }
+            link rel="icon" type="image/svg+xml" href="/assets/favicon.svg";
             link rel="stylesheet" href="/assets/style.css";
         }
     }
@@ -146,7 +147,7 @@ fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
                     "☰"
                 }
                 a.brand href="/" {
-                    span.brand-mark aria-hidden="true" { "f" }
+                    img.brand-mark src="/assets/favicon.svg" alt="" width="26" height="26" aria-hidden="true";
                     span.brand-name { "ferss" }
                 }
             }

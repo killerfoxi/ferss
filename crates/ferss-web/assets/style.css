@@ -160,20 +160,12 @@ kbd {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 800;
-  font-size: 14px;
-}
-
-[data-theme="dark"] .brand-mark {
-  color: #0e1726;
+  display: block;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .search-form {
@@ -1201,6 +1193,15 @@ kbd {
   background: var(--bg-subtle);
 }
 
+.empty-logo {
+  display: block;
+  margin: 0 auto 14px;
+  width: 88px;
+  height: 88px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+}
+
 .empty-state h2 {
   margin: 0 0 8px;
   font-size: 17px;
@@ -1560,9 +1561,19 @@ kbd {
 
 .auth-brand {
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 10px;
   margin-bottom: 6px;
+  text-align: center;
+}
+
+.auth-logo {
+  display: block;
+  width: 72px;
+  height: 72px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
 }
 
 .auth-brand h1 {
@@ -1576,6 +1587,7 @@ kbd {
   margin: 0 0 18px;
   font-size: 13px;
   color: var(--text-secondary);
+  text-align: center;
 }
 
 .auth-card .form-error {

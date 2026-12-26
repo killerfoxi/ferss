@@ -130,14 +130,26 @@ async fn unauthenticated_requests_are_protected_and_assets_are_public() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(body.contains("authentication required"));
 
-    let Ok(asset_req) = Request::builder()
-        .uri("/assets/style.css")
-        .body(Body::empty())
-    else {
+    for asset_path in [
+        "/assets/style.css",
+        "/assets/app.js",
+        "/assets/logo.svg",
+        "/assets/favicon.svg",
+    ] {
+        let Ok(asset_req) = Request::builder().uri(asset_path).body(Body::empty()) else {
+            panic!("request should build");
+        };
+        let (status, _, _) = send_req(&app, asset_req).await;
+        assert_eq!(status, StatusCode::OK, "expected public asset {asset_path}");
+    }
+
+    let Ok(login_req) = Request::builder().uri("/login").body(Body::empty()) else {
         panic!("request should build");
     };
-    let (status, _, _) = send_req(&app, asset_req).await;
+    let (status, _, login_html) = send_req(&app, login_req).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(login_html.contains("href=\"/assets/favicon.svg\""));
+    assert!(login_html.contains("src=\"/assets/logo.svg\""));
 }
 
 #[tokio::test]

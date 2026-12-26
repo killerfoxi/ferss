@@ -14,7 +14,7 @@ pub fn render(next: &str, error: Option<&str>) -> Html {
             body.auth-body {
                 main.auth-card {
                     div.auth-brand {
-                        span.brand-mark aria-hidden="true" { "f" }
+                        img.auth-logo src="/assets/logo.svg" alt="ferss logo" width="72" height="72";
                         h1 { "ferss" }
                     }
                     p.auth-subtitle { "Enter your password to continue." }

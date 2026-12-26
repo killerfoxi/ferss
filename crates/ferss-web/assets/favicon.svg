@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ferss icon">
+  <!-- Off-white rounded tile with subtle drafting border and guide circle -->
+  <rect x="1" y="1" width="62" height="62" rx="12" fill="#F7F6F2" stroke="#B8BCBF" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="27.5" fill="none" stroke="#B8BCBF" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+
+  <!-- Symmetric 8-tooth trapezoidal gear ring (outer r=25, root r=20) -->
+  <polygon
+    points="51.45,27.33 56.76,28.52 56.76,35.48 51.45,36.67 49.05,42.45 51.97,47.05 47.05,51.97 42.45,49.05 36.67,51.45 35.48,56.76 28.52,56.76 27.33,51.45 21.55,49.05 16.95,51.97 12.03,47.05 14.95,42.45 12.55,36.67 7.24,35.48 7.24,28.52 12.55,27.33 14.95,21.55 12.03,16.95 16.95,12.03 21.55,14.95 27.33,12.55 28.52,7.24 35.48,7.24 36.67,12.55 42.45,14.95 47.05,12.03 51.97,16.95 49.05,21.55"
+    fill="none"
+    stroke="#1E252B"
+    stroke-width="2.6"
+    stroke-linejoin="miter"
+  />
+
+  <!-- Outer 45-degree PCB RSS trace -->
+  <polyline
+    points="21,21 32,21 43,32 43,43"
+    fill="none"
+    stroke="#1E252B"
+    stroke-width="3.2"
+    stroke-linejoin="miter"
+  />
+  <circle cx="21" cy="21" r="2.2" fill="#F7F6F2" stroke="#1E252B" stroke-width="2"/>
+  <circle cx="43" cy="43" r="2.2" fill="#F7F6F2" stroke="#1E252B" stroke-width="2"/>
+
+  <!-- Inner 45-degree PCB RSS trace -->
+  <polyline
+    points="21,31 28,31 33,36 33,43"
+    fill="none"
+    stroke="#B55A3C"
+    stroke-width="3.2"
+    stroke-linejoin="miter"
+  />
+  <circle cx="21" cy="31" r="2.2" fill="#F7F6F2" stroke="#B55A3C" stroke-width="2"/>
+  <circle cx="33" cy="43" r="2.2" fill="#F7F6F2" stroke="#B55A3C" stroke-width="2"/>
+
+  <!-- Broadcast origin pad -->
+  <circle cx="21" cy="43" r="4" fill="#B55A3C"/>
+</svg>

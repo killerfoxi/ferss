@@ -233,9 +233,32 @@ async fn static_assets_and_empty_overview_render() {
     assert!(js.contains("spaceScroll"));
     assert!(js.contains("suppressNextShortcutChar"));
 
+    let (status, ct, logo) = send(app.clone(), Method::GET, "/assets/logo.svg", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ct.contains("image/svg+xml"),
+        "unexpected logo SVG content-type: {ct}"
+    );
+    assert!(logo.contains("viewBox=\"0 0 256 256\""));
+    assert!(logo.contains("#1E252B"));
+    assert!(logo.contains("#B55A3C"));
+
+    let (status, ct, favicon) = send(app.clone(), Method::GET, "/assets/favicon.svg", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ct.contains("image/svg+xml"),
+        "unexpected favicon SVG content-type: {ct}"
+    );
+    assert!(favicon.contains("viewBox=\"0 0 64 64\""));
+    assert!(favicon.contains("#1E252B"));
+    assert!(favicon.contains("#B55A3C"));
+
     let (status, ct, html) = send(app, Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(ct.contains("text/html"));
+    assert!(html.contains("href=\"/assets/favicon.svg\""));
+    assert!(html.contains("src=\"/assets/favicon.svg\""));
+    assert!(html.contains("src=\"/assets/logo.svg\""));
     assert!(html.contains("Your reader is empty"));
     assert!(html.contains("ferss-theme"));
     assert!(html.contains("id=\"sidebar\""));

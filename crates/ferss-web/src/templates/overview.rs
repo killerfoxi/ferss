@@ -38,6 +38,7 @@ pub fn render(summary: &SidebarSummary, now: UnixMillis) -> Html {
 
             @if rows.is_empty() {
                 div.empty-state {
+                    img.empty-logo src="/assets/logo.svg" alt="ferss logo" width="88" height="88";
                     h2 { "Your reader is empty" }
                     p {
                         "Paste any website, blog, YouTube channel, Reddit, GitHub repo, or direct feed URL to start reading."

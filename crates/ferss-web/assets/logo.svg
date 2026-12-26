@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">ferss Circuit Blueprint logo</title>
+  <defs>
+    <pattern id="dot-grid" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="6" cy="6" r="0.9" fill="#B8BCBF" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <!-- Drafting sheet background with dot-grid and hairline border -->
+  <rect x="1.5" y="1.5" width="253" height="253" rx="28" fill="#F7F6F2"/>
+  <rect x="1.5" y="1.5" width="253" height="253" rx="28" fill="url(#dot-grid)"/>
+  <rect x="1.5" y="1.5" width="253" height="253" rx="28" fill="none" stroke="#B8BCBF" stroke-width="1.5"/>
+
+  <!-- Subtle drafting guides -->
+  <g fill="none" stroke="#B8BCBF" stroke-width="1">
+    <circle cx="128" cy="128" r="102" stroke-dasharray="4 4"/>
+    <circle cx="128" cy="128" r="62"/>
+    <line x1="46" y1="210" x2="210" y2="46" stroke-dasharray="4 4"/>
+    <!-- Alignment crosshairs broken outside central signal zone -->
+    <line x1="24" y1="128" x2="62" y2="128"/>
+    <line x1="194" y1="128" x2="232" y2="128"/>
+    <line x1="128" y1="12" x2="128" y2="62"/>
+    <line x1="128" y1="194" x2="128" y2="244"/>
+    <line x1="124" y1="12" x2="132" y2="12"/>
+    <line x1="124" y1="244" x2="132" y2="244"/>
+  </g>
+
+  <!-- Symmetric 8-tooth trapezoidal gear ring (outer r=92, root r=76) -->
+  <polygon
+    points="202.2,111.55 219.1,115.2 219.1,140.8 202.2,144.45 192.1,168.83 201.47,183.37 183.37,201.47 168.83,192.1 144.45,202.2 140.8,219.1 115.2,219.1 111.55,202.2 87.17,192.1 72.63,201.47 54.53,183.37 63.9,168.83 53.8,144.45 36.9,140.8 36.9,115.2 53.8,111.55 63.9,87.17 54.53,72.63 72.63,54.53 87.17,63.9 111.55,53.8 115.2,36.9 140.8,36.9 144.45,53.8 168.83,63.9 183.37,54.53 201.47,72.63 192.1,87.17"
+    fill="none"
+    stroke="#1E252B"
+    stroke-width="4"
+    stroke-linejoin="miter"
+  />
+
+  <!-- Concentric inner track circle (r=64) with radial alignment ticks -->
+  <g fill="none" stroke="#1E252B">
+    <circle cx="128" cy="128" r="64" stroke-width="2.5"/>
+    <g stroke-width="1.5">
+      <line x1="192" y1="128" x2="197.5" y2="128"/>
+      <line x1="128" y1="192" x2="128" y2="197.5"/>
+      <line x1="64" y1="128" x2="58.5" y2="128"/>
+      <line x1="128" y1="64" x2="128" y2="58.5"/>
+      <line x1="173.25" y1="173.25" x2="177.14" y2="177.14"/>
+      <line x1="82.75" y1="173.25" x2="78.86" y2="177.14"/>
+      <line x1="82.75" y1="82.75" x2="78.86" y2="78.86"/>
+      <line x1="173.25" y1="82.75" x2="177.14" y2="78.86"/>
+    </g>
+  </g>
+
+  <!-- Central RSS signal as 45-degree PCB traces -->
+  <!-- Outer trace and 45-degree breakout spur -->
+  <polyline
+    points="96,98 128,98 158,128 158,160"
+    fill="none"
+    stroke="#1E252B"
+    stroke-width="4.5"
+    stroke-linejoin="miter"
+  />
+  <line x1="143" y1="113" x2="155" y2="101" stroke="#B55A3C" stroke-width="3" stroke-linecap="butt"/>
+  <circle cx="96" cy="98" r="4.5" fill="#F7F6F2" stroke="#1E252B" stroke-width="3"/>
+  <circle cx="158" cy="160" r="4.5" fill="#F7F6F2" stroke="#1E252B" stroke-width="3"/>
+  <circle cx="155" cy="101" r="3.5" fill="#F7F6F2" stroke="#B55A3C" stroke-width="2.5"/>
+
+  <!-- Inner trace -->
+  <polyline
+    points="96,126 114,126 130,142 130,160"
+    fill="none"
+    stroke="#B55A3C"
+    stroke-width="4.5"
+    stroke-linejoin="miter"
+  />
+  <circle cx="96" cy="126" r="4.5" fill="#F7F6F2" stroke="#B55A3C" stroke-width="3"/>
+  <circle cx="130" cy="160" r="4.5" fill="#F7F6F2" stroke="#B55A3C" stroke-width="3"/>
+
+  <!-- Focal lower-left broadcast origin pad -->
+  <circle cx="96" cy="160" r="11" fill="#F7F6F2" stroke="#B55A3C" stroke-width="2.5"/>
+  <circle cx="96" cy="160" r="5.5" fill="#B55A3C"/>
+
+  <!-- Code-syntax drafting motifs: < > axis ticks and :: double-via revision mark -->
+  <g fill="none" stroke="#1E252B" stroke-width="2.5" stroke-linejoin="miter" stroke-linecap="square">
+    <polyline points="20,120 12,128 20,136"/>
+    <polyline points="236,120 244,128 236,136"/>
+  </g>
+  <g fill="#F7F6F2" stroke="#B55A3C" stroke-width="1.6">
+    <circle cx="221" cy="225" r="2.2"/>
+    <circle cx="221" cy="233" r="2.2"/>
+    <circle cx="230" cy="225" r="2.2"/>
+    <circle cx="230" cy="233" r="2.2"/>
+  </g>
+</svg>
