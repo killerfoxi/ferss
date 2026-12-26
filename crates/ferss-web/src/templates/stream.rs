@@ -299,9 +299,7 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
     let rel_time = format_relative_time(entry.published_at, now);
 
     html! {
-        article
-            id=(format!("entry-{}", entry.id))
-            class="entry"
+        article.entry
             .is-read[is_read]
             .is-unread[!is_read]
             .is-new[entry.is_new]
@@ -309,6 +307,7 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
             .is-collapsed[!is_expanded]
             .is-active[active]
             .is-showing-full-text[has_full_text]
+            id=(format!("entry-{}", entry.id))
             data-entry-id=(entry.id)
             data-feed-id=(entry.feed_id)
             data-read=(is_read)

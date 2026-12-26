@@ -140,7 +140,7 @@ fn render_feed_row(row: &FlatFeedRow<'_>, now: UnixMillis) -> Html {
     let is_failing = feed_is_failing(feed);
 
     html! {
-        tr.overview-row.(if is_failing { "is-failing" } else { "" })
+        tr.overview-row.is-failing[is_failing]
             data-feed-id=(feed.id)
         {
             td.feed-cell {

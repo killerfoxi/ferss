@@ -231,6 +231,7 @@ async fn static_assets_and_empty_overview_render() {
     assert!(js.contains("queueMarkRead"));
     assert!(js.contains("flushPendingReads"));
     assert!(js.contains("spaceScroll"));
+    assert!(js.contains("suppressNextShortcutChar"));
 
     let (status, ct, html) = send(app, Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -322,6 +323,20 @@ async fn setup_mock_and_seed(app: &axum::Router, base_url: &str) -> (String, Str
     (folder_id, feed_id, failing_feed_id)
 }
 
+fn assert_stream_classes(stream_html: &str) {
+    assert!(stream_html.contains("class=\"entry is-unread is-new is-expanded is-active\""));
+    assert!(stream_html.contains("class=\"entry is-unread is-new is-expanded\""));
+    assert!(!stream_html.contains("class=\"entry\""));
+    assert!(!stream_html.contains("class=\" "));
+    assert!(stream_html.contains("class=\"btn btn-sm entry-action-full-text\""));
+    assert!(stream_html.contains("class=\"seg-btn is-active\""));
+    assert!(stream_html.contains("class=\"seg-btn\""));
+    assert!(!stream_html.contains("class=\"seg-btn \""));
+    assert!(stream_html.contains("class=\"sidebar-link is-active\""));
+    assert!(stream_html.contains("class=\"sidebar-link\""));
+    assert!(!stream_html.contains("class=\"sidebar-link \""));
+}
+
 async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_id: &str) {
     let (status, _, overview_html) = send(app.clone(), Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -329,6 +344,11 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert!(overview_html.contains("Engineering"));
     assert!(overview_html.contains("Failing Feeds"));
     assert!(overview_html.contains("health-error"));
+    assert!(overview_html.contains("class=\"overview-row is-failing\""));
+    assert!(overview_html.contains("class=\"overview-row\""));
+    assert!(overview_html.contains("class=\"sidebar-link is-active\""));
+    assert!(!overview_html.contains("class=\" "));
+    assert!(!overview_html.contains("class=\"overview-row \""));
 
     // All Items Expanded view (newest first, page_size = 2).
     let (status, _, stream_html) = send(
@@ -344,6 +364,7 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert!(!stream_html.contains("Older Dispatch"));
     assert!(stream_html.contains("id=\"btn-load-more\""));
     assert!(stream_html.contains("data-snapshot-at="));
+    assert_stream_classes(&stream_html);
     for attr in [
         "data-entry-id=",
         "data-feed-id=",
@@ -380,6 +401,10 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert_eq!(status, StatusCode::OK);
     assert!(list_html.contains("view-list"));
     assert!(list_html.contains("Older Dispatch"));
+    assert!(list_html.contains("class=\"entry is-unread is-new is-collapsed is-active\""));
+    assert!(list_html.contains("class=\"entry is-unread is-new is-collapsed\""));
+    assert!(list_html.contains("class=\"sidebar-feed-link is-active\""));
+    assert!(!list_html.contains("class=\"entry\""));
     assert!(!list_html.contains("<script>alert"));
     let older_pos = list_html.find("Older Dispatch").unwrap_or(usize::MAX);
     let middle_pos = list_html.find("Middle Dispatch").unwrap_or(0);
@@ -395,6 +420,7 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert_eq!(status, StatusCode::OK);
     assert!(folder_html.contains("Engineering"));
     assert!(folder_html.contains("Newest Dispatch"));
+    assert!(folder_html.contains("class=\"sidebar-folder-link is-active\""));
 
     // Fragment pagination API fetches the third entry (offset=2).
     let (status, _, page2_body) = send(
@@ -416,6 +442,45 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     );
 }
 
+async fn assert_full_text_and_search(app: &axum::Router, newest_id: ferss_core::EntryId) {
+    let (status, _, ft_body) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/api/entries/{newest_id}/full-text"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        parse_json(&ft_body)["full_text_html"]
+            .as_str()
+            .unwrap_or("")
+            .contains("zebraquartz")
+    );
+
+    let (status, _, ft_stream_html) = send(
+        app.clone(),
+        Method::GET,
+        "/stream/all?view=expanded&filter=unread&sort=newest",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ft_stream_html.contains(
+            "class=\"entry is-unread is-new is-expanded is-active is-showing-full-text\""
+        )
+    );
+    assert!(ft_stream_html.contains("class=\"btn btn-sm entry-action-full-text is-active\""));
+
+    let (status, _, search_html) =
+        send(app.clone(), Method::GET, "/search?q=zebraquartz", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(search_html.contains("<mark>zebraquartz</mark>"));
+    assert!(search_html.contains("Newest Dispatch"));
+    assert!(search_html.contains("class=\"entry search-hit is-unread\""));
+}
+
 async fn assert_full_text_search_and_read_ops(app: &axum::Router, state: &WebState, feed_id: &str) {
     let entries = state
         .store()
@@ -433,26 +498,7 @@ async fn assert_full_text_search_and_read_ops(app: &axum::Router, state: &WebSta
     let newest_id = entries[0].id;
     let middle_id = entries[1].id;
 
-    let (status, _, ft_body) = send(
-        app.clone(),
-        Method::POST,
-        &format!("/api/entries/{newest_id}/full-text"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        parse_json(&ft_body)["full_text_html"]
-            .as_str()
-            .unwrap_or("")
-            .contains("zebraquartz")
-    );
-
-    let (status, _, search_html) =
-        send(app.clone(), Method::GET, "/search?q=zebraquartz", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(search_html.contains("<mark>zebraquartz</mark>"));
-    assert!(search_html.contains("Newest Dispatch"));
+    assert_full_text_and_search(app, newest_id).await;
 
     let (status, _, read_body) = send(
         app.clone(),
@@ -507,6 +553,11 @@ async fn assert_full_text_search_and_read_ops(app: &axum::Router, state: &WebSta
             .map_or(0, Vec::len),
         2
     );
+
+    let (status, _, empty_unread_html) =
+        send(app.clone(), Method::GET, "/stream/all?filter=unread", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty_unread_html.contains("class=\"sidebar-count is-zero\""));
 }
 
 async fn assert_crud_and_errors(

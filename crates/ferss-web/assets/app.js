@@ -38,6 +38,10 @@
   let pendingChord = null;
   let chordTimer = 0;
 
+  /* One-shot guard preventing a focus-moving shortcut's char/keypress event from leaking into the input */
+  let suppressedShortcutKey = null;
+  let suppressedShortcutTimer = 0;
+
   /* Pagination state */
   let isLoadingMore = false;
   let loadMoreObserver = null;
@@ -300,13 +304,15 @@
   }
 
   /* Modals */
-  function openModal(id) {
+  function openModal(id, { focusSelector = null } = {}) {
     clearChord();
     closeModals();
     const modal = qs(`#${id}`);
     if (!modal) return;
     modal.hidden = false;
-    const focusTarget = qs("input, select, button", modal);
+    const focusTarget = focusSelector
+      ? qs(focusSelector, modal)
+      : qs("input, select, button", modal);
     if (focusTarget) focusTarget.focus();
   }
 
@@ -329,10 +335,9 @@
     if (step2) step2.hidden = true;
     if (err1) err1.hidden = true;
     if (err2) err2.hidden = true;
-    openModal("subscribe-modal");
+    openModal("subscribe-modal", { focusSelector: "#subscribe-url-input" });
     const urlInput = qs("#subscribe-url-input");
     if (urlInput) {
-      urlInput.focus();
       urlInput.select();
     }
   }
@@ -1306,29 +1311,45 @@
     return closed;
   }
 
+  function clearSuppressedShortcutChar() {
+    suppressedShortcutKey = null;
+    if (suppressedShortcutTimer) {
+      window.clearTimeout(suppressedShortcutTimer);
+      suppressedShortcutTimer = 0;
+    }
+  }
+
+  function suppressNextShortcutChar(key) {
+    clearSuppressedShortcutChar();
+    suppressedShortcutKey = key;
+    suppressedShortcutTimer = window.setTimeout(clearSuppressedShortcutChar, 120);
+  }
+
   function handleEscape() {
     clearChord();
     if (activeOpenModal()) {
       closeModals();
-      return;
+      return true;
     }
-    if (closeOpenSettingsPopovers()) return;
+    if (closeOpenSettingsPopovers()) return true;
     const shell = qs(".app-shell");
     if (shell?.classList.contains("sidebar-open-mobile")) {
       closeMobileSidebar();
-      return;
+      return true;
     }
     const active = document.activeElement;
     if (active && isEditableElement(active) && typeof active.blur === "function") {
       active.blur();
+      return true;
     }
+    return false;
   }
 
   function handleKeydown(event) {
     if (event.isComposing) return;
 
     if (event.key === "Escape") {
-      handleEscape();
+      if (handleEscape()) event.preventDefault();
       return;
     }
 
@@ -1381,6 +1402,7 @@
       const searchInput = qs("#search-input");
       if (searchInput) {
         event.preventDefault();
+        suppressNextShortcutChar(key);
         searchInput.focus();
         searchInput.select();
       }
@@ -1393,6 +1415,7 @@
     }
     if (key === "a" && !event.shiftKey) {
       event.preventDefault();
+      suppressNextShortcutChar(key);
       openSubscribeModal();
       return;
     }
@@ -1515,6 +1538,34 @@
     });
 
     document.addEventListener("keydown", handleKeydown);
+    document.addEventListener(
+      "keypress",
+      (event) => {
+        if (suppressedShortcutKey && event.key === suppressedShortcutKey) {
+          event.preventDefault();
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      "beforeinput",
+      (event) => {
+        if (suppressedShortcutKey && event.data === suppressedShortcutKey) {
+          event.preventDefault();
+          clearSuppressedShortcutChar();
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      "keyup",
+      (event) => {
+        if (suppressedShortcutKey && event.key === suppressedShortcutKey) {
+          clearSuppressedShortcutChar();
+        }
+      },
+      true
+    );
   }
 
   function initButtons() {

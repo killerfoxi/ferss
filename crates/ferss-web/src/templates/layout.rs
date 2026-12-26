@@ -247,33 +247,33 @@ fn stream_toolbar(controls: StreamControls) -> Html {
     html! {
         div.toolbar-controls data-current-view=(view_param(controls.view)) data-current-filter=(filter_param(controls.filter)) data-current-sort=(sort_param(controls.sort)) {
             div.segmented role="group" aria-label="View mode" {
-                a.seg-btn.(active_class(controls.view == StreamViewMode::Expanded))
+                a.seg-btn.is-active[controls.view == StreamViewMode::Expanded]
                     href=(expanded_url)
                     data-view-link="expanded"
                     title="Expanded view (1)"
                 { "Expanded" }
-                a.seg-btn.(active_class(controls.view == StreamViewMode::List))
+                a.seg-btn.is-active[controls.view == StreamViewMode::List]
                     href=(list_url)
                     data-view-link="list"
                     title="List view (2)"
                 { "List" }
             }
             div.segmented role="group" aria-label="Read filter" {
-                a.seg-btn.(active_class(controls.filter == ReadFilter::UnreadOnly))
+                a.seg-btn.is-active[controls.filter == ReadFilter::UnreadOnly]
                     href=(unread_url)
                     title="Show unread only"
                 { "Unread" }
-                a.seg-btn.(active_class(controls.filter == ReadFilter::All))
+                a.seg-btn.is-active[controls.filter == ReadFilter::All]
                     href=(all_url)
                     title="Show all entries"
                 { "All" }
             }
             div.segmented role="group" aria-label="Sort order" {
-                a.seg-btn.(active_class(controls.sort == SortOrder::NewestFirst))
+                a.seg-btn.is-active[controls.sort == SortOrder::NewestFirst]
                     href=(newest_url)
                     title="Newest first"
                 { "Newest" }
-                a.seg-btn.(active_class(controls.sort == SortOrder::OldestFirst))
+                a.seg-btn.is-active[controls.sort == SortOrder::OldestFirst]
                     href=(oldest_url)
                     title="Oldest first"
                 { "Oldest" }
@@ -294,7 +294,7 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
             nav.sidebar-nav {
                 ul.sidebar-primary {
                     li {
-                        a.sidebar-link.(active_class(active == ActiveNav::Overview)) href="/" {
+                        a.sidebar-link.is-active[active == ActiveNav::Overview] href="/" {
                             span.sidebar-icon aria-hidden="true" { "⌂" }
                             span.sidebar-label { "Home" }
                             @if summary.total_new > 0 {
@@ -305,10 +305,10 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
                         }
                     }
                     li {
-                        a.sidebar-link.(active_class(active == ActiveNav::AllItems)) href="/stream/all" {
+                        a.sidebar-link.is-active[active == ActiveNav::AllItems] href="/stream/all" {
                             span.sidebar-icon aria-hidden="true" { "▤" }
                             span.sidebar-label { "All Items" }
-                            span #sidebar-total-unread.sidebar-count.(zero_class(summary.total_unread)) {
+                            span #sidebar-total-unread.sidebar-count.is-zero[summary.total_unread == 0] {
                                 (summary.total_unread)
                             }
                         }
@@ -352,11 +352,11 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
                                 data-unread-count=(folder_ov.unread_count)
                             {
                                 summary.sidebar-folder-summary {
-                                    a.sidebar-folder-link.(active_class(active == ActiveNav::Folder(folder_id)))
+                                    a.sidebar-folder-link.is-active[active == ActiveNav::Folder(folder_id)]
                                         href=(format!("/stream/folder/{folder_id}"))
                                     {
                                         span.sidebar-label { (folder_ov.folder.name.as_str()) }
-                                        span.sidebar-count.(zero_class(folder_ov.unread_count))
+                                        span.sidebar-count.is-zero[folder_ov.unread_count == 0]
                                             data-folder-unread-id=(folder_id)
                                         {
                                             (folder_ov.unread_count)
@@ -404,7 +404,7 @@ fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
             data-feed-id=(feed.id)
             data-unread-count=(feed_ov.unread_count)
         {
-            a.sidebar-feed-link.(active_class(active == ActiveNav::Feed(feed.id)))
+            a.sidebar-feed-link.is-active[active == ActiveNav::Feed(feed.id)]
                 href=(format!("/stream/feed/{}", feed.id))
                 title=(title)
             {
@@ -415,7 +415,7 @@ fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
                 @if is_failing {
                     span.sidebar-warn title=[feed.last_error.as_deref()] aria-label="Fetch error" { "!" }
                 }
-                span.sidebar-count.(zero_class(feed_ov.unread_count))
+                span.sidebar-count.is-zero[feed_ov.unread_count == 0]
                     data-feed-unread-id=(feed.id)
                 {
                     (feed_ov.unread_count)
@@ -548,12 +548,4 @@ fn help_modal() -> Html {
             }
         }
     }
-}
-
-const fn active_class(is_active: bool) -> &'static str {
-    if is_active { "is-active" } else { "" }
-}
-
-const fn zero_class(count: u64) -> &'static str {
-    if count == 0 { "is-zero" } else { "" }
 }
