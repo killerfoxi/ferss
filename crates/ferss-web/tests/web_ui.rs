@@ -210,6 +210,10 @@ async fn static_assets_and_empty_overview_render() {
     assert_eq!(status, StatusCode::OK);
     assert!(ct.contains("text/css"), "unexpected CSS content-type: {ct}");
     assert!(css.contains(".entry.is-active"));
+    assert!(css.contains("scroll-margin-top"));
+    assert!(css.contains(".chord-indicator"));
+    assert!(css.contains(".full-text-badge"));
+    assert!(css.contains(".is-keep-unread"));
 
     let (status, ct, js) = send(app.clone(), Method::GET, "/assets/app.js", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -218,14 +222,26 @@ async fn static_assets_and_empty_overview_render() {
         "unexpected JS content-type: {ct}"
     );
     assert!(js.contains("window.Ferss"));
+    assert!(js.contains("IntersectionObserver"));
+    assert!(js.contains("keepalive"));
+    assert!(js.contains("keepUnread"));
+    assert!(js.contains("entryBodyCache"));
+    assert!(js.contains("handleKeydown"));
+    assert!(js.contains("queueMarkRead"));
+    assert!(js.contains("flushPendingReads"));
+    assert!(js.contains("spaceScroll"));
 
     let (status, ct, html) = send(app, Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(ct.contains("text/html"));
     assert!(html.contains("Your reader is empty"));
     assert!(html.contains("ferss-theme"));
+    assert!(html.contains("id=\"sidebar\""));
+    assert!(html.contains("id=\"search-input\""));
     assert!(html.contains("id=\"subscribe-modal\""));
     assert!(html.contains("id=\"help-modal\""));
+    assert!(html.contains("id=\"chord-indicator\""));
+    assert!(html.contains("id=\"toast-container\""));
 }
 
 async fn setup_mock_and_seed(app: &axum::Router, base_url: &str) -> (String, String, String) {
@@ -327,6 +343,29 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert!(!stream_html.contains("Older Dispatch"));
     assert!(stream_html.contains("id=\"btn-load-more\""));
     assert!(stream_html.contains("data-snapshot-at="));
+    for attr in [
+        "data-entry-id=",
+        "data-feed-id=",
+        "data-read=",
+        "data-new=",
+        "data-url=",
+        "data-fetched-at=",
+        "data-has-full-text=",
+        "data-body-mode=",
+        "data-expanded=",
+        "full-text-badge",
+        "id=\"sidebar\"",
+        "id=\"search-input\"",
+        "id=\"subscribe-modal\"",
+        "id=\"help-modal\"",
+        "id=\"chord-indicator\"",
+        "id=\"toast-container\"",
+    ] {
+        assert!(
+            stream_html.contains(attr),
+            "missing expected keyboard/scroll DOM hook: {attr}"
+        );
+    }
     assert!(!stream_html.contains("<script>alert"));
 
     // List view & oldest-first sorting verifies XSS stripping on Older Dispatch.
@@ -575,4 +614,153 @@ async fn discover_subscribe_streams_sanitization_and_pagination() {
     assert_overview_and_streams(&app, &folder_id, &feed_id).await;
     assert_full_text_search_and_read_ops(&app, &state, &feed_id).await;
     assert_crud_and_errors(&app, &folder_id, &feed_id, &failing_feed_id).await;
+}
+
+async fn assert_batch_mark_and_undo_counts(
+    app: &axum::Router,
+    feed_id: &str,
+    entries: &[ferss_core::StreamEntry],
+) {
+    // 1. Batched scroll-to-mark-read marks two entries read in one request.
+    let (status, _, batch_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/entries/read",
+        Some(json!({
+            "entry_ids": [entries[0].id, entries[1].id],
+            "is_read": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let batch_json = parse_json(&batch_body);
+    assert_eq!(batch_json["updated"], 2);
+    assert_eq!(batch_json["counts"]["total_unread"], 1);
+    assert_eq!(batch_json["counts"]["folders"][0]["unread_count"], 1);
+    assert_eq!(
+        batch_json["counts"]["folders"][0]["feeds"][0]["unread_count"],
+        1
+    );
+
+    // 2. Keep Unread (`m`) restores one entry via single-entry POST.
+    let (status, _, keep_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/entries/read",
+        Some(json!({
+            "entry_ids": [entries[1].id],
+            "is_read": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let keep_json = parse_json(&keep_body);
+    assert_eq!(keep_json["counts"]["total_unread"], 2);
+    assert_eq!(keep_json["counts"]["folders"][0]["unread_count"], 2);
+
+    // 3. Shift+A marks remaining unread entries in this feed read.
+    let snapshot_at = UnixMillis::now().as_millis().saturating_add(1_000);
+    let (status, _, mark_all_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/stream/mark-all-read",
+        Some(json!({
+            "scope": format!("feed:{feed_id}"),
+            "fetched_at_lte": snapshot_at
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mark_all_json = parse_json(&mark_all_body);
+    assert_eq!(mark_all_json["counts"]["total_unread"], 0);
+    assert_eq!(mark_all_json["counts"]["folders"][0]["unread_count"], 0);
+    let affected = mark_all_json["affected_entry_ids"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert_eq!(affected.len(), 2);
+
+    // 4. Undo toast restores the exact affected entries back to unread.
+    let (status, _, undo_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/entries/read",
+        Some(json!({
+            "entry_ids": affected,
+            "is_read": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let undo_json = parse_json(&undo_body);
+    assert_eq!(undo_json["counts"]["total_unread"], 2);
+    assert_eq!(undo_json["counts"]["folders"][0]["unread_count"], 2);
+    assert_eq!(
+        undo_json["counts"]["folders"][0]["feeds"][0]["unread_count"],
+        2
+    );
+}
+
+#[tokio::test]
+async fn batched_read_sync_and_mark_all_read_undo_round_trip() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    let (status, _, folder_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Daily" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let folder_id = parse_json(&folder_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, feed_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "folder_id": folder_id,
+            "fetch_full_text": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let feed_id = parse_json(&feed_body)["feed"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let Ok(entries) = state
+        .store()
+        .query_stream(ferss_core::StreamQuery {
+            scope: ferss_core::StreamScope::All,
+            read_filter: ferss_core::ReadFilter::All,
+            sort: ferss_core::SortOrder::NewestFirst,
+            limit: 10,
+            offset: 0,
+        })
+        .await
+    else {
+        panic!("query_stream should succeed");
+    };
+    assert_eq!(entries.len(), 3);
+
+    assert_batch_mark_and_undo_counts(&app, &feed_id, &entries).await;
 }

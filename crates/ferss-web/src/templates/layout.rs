@@ -94,6 +94,7 @@ pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
                 }
                 (subscribe_modal(ctx.summary))
                 (help_modal())
+                div #chord-indicator.chord-indicator hidden aria-live="polite" {}
                 div #toast-container.toast-container aria-live="polite" aria-atomic="false" {}
                 script src="/assets/app.js" defer {}
             }

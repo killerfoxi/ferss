@@ -308,6 +308,7 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
             .is-expanded[is_expanded]
             .is-collapsed[!is_expanded]
             .is-active[active]
+            .is-showing-full-text[has_full_text]
             data-entry-id=(entry.id)
             data-feed-id=(entry.feed_id)
             data-read=(is_read)
@@ -315,6 +316,7 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
             data-url=[entry.url.as_ref().map(AsRef::as_ref)]
             data-fetched-at=(entry.fetched_at.as_millis())
             data-has-full-text=(has_full_text)
+            data-body-mode=(if has_full_text { "full" } else { "feed" })
             data-expanded=(is_expanded)
         {
             @if view == StreamViewMode::List {
@@ -358,6 +360,8 @@ fn render_entry_expandable(
         div.entry-expandable hidden[!is_expanded] {
             (entry_header(entry, title, rel_time))
 
+            span.full-text-badge { "Full article" }
+
             div.entry-body {
                 @if let Some(sanitized) = entry.preferred_body_html() {
                     // XSS-SAFETY: `SanitizedHtml` witness guarantees allowlist sanitization via `ammonia`.
@@ -379,9 +383,10 @@ fn render_entry_expandable(
                 }
                 @if let Some(url) = &entry.url {
                     button.btn.btn-sm.entry-action-full-text
+                        .is-active[has_full_text]
                         type="button"
                         data-action="full-text"
-                        title="Fetch full article text (f)"
+                        title=(if has_full_text { "Full article already loaded (f)" } else { "Fetch full article text (f)" })
                     {
                         @if has_full_text { "Full text loaded" } @else { "Full text" }
                     }

@@ -1,5 +1,5 @@
-/* ferss — Core UI interactivity (Milestone 3).
- * Keyboard navigation & scroll-to-mark-read layer onto window.Ferss in Milestone 4.
+/* ferss — Interactive UI + Google Reader Vim Keyboard & Scroll Engine (Milestone 4).
+ * Zero external deps, optimistic <16ms DOM updates, debounced batched read sync.
  */
 (() => {
   "use strict";
@@ -9,8 +9,37 @@
   const UNREAD_ONLY_KEY = "ferss-sidebar-unread-only";
   const MOBILE_QUERY = window.matchMedia("(max-width: 800px)");
 
+  const READING_LINE_PX = 80;
+  const SCROLL_TOP_MARGIN_PX = 12;
+  const SCROLL_STEP_RATIO = 0.85;
+  const BOTTOM_EPSILON_PX = 24;
+  const TOP_EPSILON_PX = 24;
+  const READ_BATCH_DEBOUNCE_MS = 250;
+  const CHORD_TIMEOUT_MS = 1000;
+  const SUPPRESS_SCROLL_MS = 250;
+  const LOAD_MORE_LOOKAHEAD = 5;
+
   const qs = (sel, root = document) => root.querySelector(sel);
   const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  /* Ephemeral per-entry state for Full Text toggle & in-flight deduplication */
+  const entryBodyCache = new WeakMap();
+  const fullTextInFlight = new WeakSet();
+
+  /* Batched scroll-to-mark-read state */
+  const pendingReadIds = new Set();
+  const pendingReadMeta = new Map();
+  let readFlushTimer = 0;
+  let suppressScrollReadUntil = 0;
+  let scrollRafId = 0;
+
+  /* Chord state (`g h`, `g a`) */
+  let pendingChord = null;
+  let chordTimer = 0;
+
+  /* Pagination state */
+  let isLoadingMore = false;
+  let loadMoreObserver = null;
 
   async function api(url, options = {}) {
     const headers = Object.assign(
@@ -69,8 +98,21 @@
 
   function setBadgeCount(el, count) {
     if (!el) return;
-    el.textContent = String(count);
-    el.classList.toggle("is-zero", count === 0);
+    const safe = Math.max(0, Number(count) || 0);
+    el.textContent = String(safe);
+    el.classList.toggle("is-zero", safe === 0);
+  }
+
+  function parseBadgeCount(el) {
+    if (!el) return 0;
+    const parsed = Number.parseInt(el.textContent || "0", 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function setStreamHeaderCount(count) {
+    const headerCount = qs(".stream-header .header-count");
+    if (!headerCount) return;
+    headerCount.textContent = `${Math.max(0, count)} unread`;
   }
 
   function applyCounts(counts) {
@@ -104,25 +146,84 @@
       }
     }
 
+    const streamContainer = qs("#stream-container");
+    const activeScope = streamContainer?.dataset.scope || "";
+    const activeScopeId = streamContainer?.dataset.scopeId || "";
+    if (activeScope === "all") {
+      setStreamHeaderCount(counts.total_unread);
+    }
+
     for (const folderOv of counts.folders || []) {
       const fid = folderOv.folder.id;
       setBadgeCount(qs(`[data-folder-unread-id="${CSS.escape(fid)}"]`), folderOv.unread_count);
       const details = qs(`.sidebar-folder[data-folder-id="${CSS.escape(fid)}"]`);
       if (details) details.dataset.unreadCount = String(folderOv.unread_count);
+      if (activeScope === "folder" && activeScopeId === fid) {
+        setStreamHeaderCount(folderOv.unread_count);
+      }
       for (const feedOv of folderOv.feeds || []) {
-        updateFeedBadge(feedOv);
+        updateFeedBadge(feedOv, activeScope, activeScopeId);
       }
     }
     for (const feedOv of counts.uncategorized || []) {
-      updateFeedBadge(feedOv);
+      updateFeedBadge(feedOv, activeScope, activeScopeId);
     }
   }
 
-  function updateFeedBadge(feedOv) {
+  function updateFeedBadge(feedOv, activeScope, activeScopeId) {
     const id = feedOv.feed.id;
     setBadgeCount(qs(`[data-feed-unread-id="${CSS.escape(id)}"]`), feedOv.unread_count);
     const li = qs(`.sidebar-feed[data-feed-id="${CSS.escape(id)}"]`);
     if (li) li.dataset.unreadCount = String(feedOv.unread_count);
+    if (activeScope === "feed" && activeScopeId === id) {
+      setStreamHeaderCount(feedOv.unread_count);
+    }
+  }
+
+  function adjustUnreadCountsOptimistic(feedId, delta) {
+    if (!delta) return;
+
+    const totalBadge = qs("#sidebar-total-unread");
+    if (totalBadge) {
+      setBadgeCount(totalBadge, parseBadgeCount(totalBadge) + delta);
+    }
+
+    let folderId = null;
+    if (feedId) {
+      const escapedFeed = CSS.escape(feedId);
+      const feedBadge = qs(`[data-feed-unread-id="${escapedFeed}"]`);
+      const nextFeed = Math.max(0, parseBadgeCount(feedBadge) + delta);
+      if (feedBadge) setBadgeCount(feedBadge, nextFeed);
+      const li = qs(`.sidebar-feed[data-feed-id="${escapedFeed}"]`);
+      if (li) {
+        li.dataset.unreadCount = String(nextFeed);
+        const folderDetails = li.closest(".sidebar-folder");
+        if (folderDetails) {
+          folderId = folderDetails.dataset.folderId || null;
+          const folderBadge = qs(`[data-folder-unread-id="${CSS.escape(folderId || "")}"]`);
+          const nextFolder = Math.max(0, parseBadgeCount(folderBadge) + delta);
+          if (folderBadge) setBadgeCount(folderBadge, nextFolder);
+          folderDetails.dataset.unreadCount = String(nextFolder);
+        }
+      }
+    }
+
+    const streamContainer = qs("#stream-container");
+    const headerCount = qs(".stream-header .header-count");
+    if (streamContainer && headerCount) {
+      const scope = streamContainer.dataset.scope;
+      const scopeId = streamContainer.dataset.scopeId;
+      const matches =
+        scope === "all" ||
+        (scope === "feed" && scopeId === feedId) ||
+        (scope === "folder" && folderId && scopeId === folderId);
+      if (matches) {
+        const current = Number.parseInt(headerCount.textContent || "0", 10);
+        if (Number.isFinite(current)) {
+          setStreamHeaderCount(current + delta);
+        }
+      }
+    }
   }
 
   function toggleTheme() {
@@ -198,6 +299,7 @@
 
   /* Modals */
   function openModal(id) {
+    clearChord();
     closeModals();
     const modal = qs(`#${id}`);
     if (!modal) return;
@@ -210,6 +312,10 @@
     for (const modal of qsa(".modal")) {
       modal.hidden = true;
     }
+  }
+
+  function activeOpenModal() {
+    return qs(".modal:not([hidden])");
   }
 
   function openSubscribeModal() {
@@ -366,7 +472,10 @@
             const res = await api("/api/feeds", { method: "POST", body: payload });
             lastRedirect = res.redirect_url || lastRedirect;
           }
-          window.location.assign(selected.length === 1 ? lastRedirect : folderId ? `/stream/folder/${folderId}` : "/");
+          flushPendingReads({ keepalive: true });
+          window.location.assign(
+            selected.length === 1 ? lastRedirect : folderId ? `/stream/folder/${folderId}` : "/"
+          );
         } catch (err) {
           showFormError(err2, err.message);
         } finally {
@@ -481,7 +590,11 @@
   }
 
   async function refreshFeed(feedId, triggerBtn) {
-    if (triggerBtn) triggerBtn.disabled = true;
+    const prevText = triggerBtn?.textContent;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      if (triggerBtn.id === "btn-refresh") triggerBtn.textContent = "Refreshing…";
+    }
     try {
       const res = await api(`/api/feeds/${encodeURIComponent(feedId)}/refresh`, { method: "POST" });
       applyCounts(res.counts);
@@ -491,17 +604,27 @@
       } else {
         const added = outcome.entries_added || 0;
         toast(added > 0 ? `Added ${added} new ${added === 1 ? "entry" : "entries"}` : "Feed is up to date");
-        if (added > 0) window.location.reload();
+        if (added > 0) {
+          await flushPendingReads();
+          window.location.reload();
+        }
       }
     } catch (err) {
       toast(err.message, { type: "error" });
     } finally {
-      if (triggerBtn) triggerBtn.disabled = false;
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        if (prevText !== undefined) triggerBtn.textContent = prevText;
+      }
     }
   }
 
   async function refreshAll(triggerBtn) {
-    if (triggerBtn) triggerBtn.disabled = true;
+    const prevText = triggerBtn?.textContent;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Refreshing…";
+    }
     try {
       const res = await api("/api/refresh", { method: "POST" });
       applyCounts(res.counts);
@@ -509,20 +632,27 @@
       const failed = (res.outcomes || []).filter((o) => o.status === "failed").length;
       const suffix = failed > 0 ? ` (${failed} failed)` : "";
       toast(added > 0 ? `Fetched ${added} new entries${suffix}` : `All feeds up to date${suffix}`);
-      window.location.reload();
+      if (added > 0) {
+        await flushPendingReads();
+        window.location.reload();
+      }
     } catch (err) {
       toast(err.message, { type: "error" });
     } finally {
-      if (triggerBtn) triggerBtn.disabled = false;
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        if (prevText !== undefined) triggerBtn.textContent = prevText;
+      }
     }
   }
 
   async function refreshCurrent(triggerBtn) {
-    const feedId = qs("#btn-refresh")?.dataset.feedId;
+    const btn = triggerBtn || qs("#btn-refresh");
+    const feedId = btn?.dataset.feedId;
     if (feedId) {
-      await refreshFeed(feedId, triggerBtn);
+      await refreshFeed(feedId, btn);
     } else {
-      await refreshAll(triggerBtn);
+      await refreshAll(btn);
     }
   }
 
@@ -540,13 +670,107 @@
     if (readBtn) readBtn.textContent = isRead ? "Keep unread" : "Mark read";
   }
 
-  async function toggleEntryRead(article, forceRead = null) {
+  function setKeepUnread(article, keep) {
+    if (keep) {
+      article.dataset.keepUnread = "true";
+      article.classList.add("is-keep-unread");
+    } else {
+      delete article.dataset.keepUnread;
+      article.classList.remove("is-keep-unread");
+    }
+  }
+
+  function cancelPendingRead(entryId) {
+    if (!entryId || !pendingReadIds.has(entryId)) return;
+    pendingReadIds.delete(entryId);
+    pendingReadMeta.delete(entryId);
+    if (pendingReadIds.size === 0 && readFlushTimer) {
+      window.clearTimeout(readFlushTimer);
+      readFlushTimer = 0;
+    }
+  }
+
+  function queueMarkRead(article) {
+    if (!article) return;
+    const entryId = article.dataset.entryId;
+    if (!entryId) return;
+    if (article.dataset.read === "true") return;
+    if (article.dataset.keepUnread === "true") return;
+
+    const feedId = article.dataset.feedId || "";
+    updateEntryReadDom(article, true);
+    adjustUnreadCountsOptimistic(feedId, -1);
+
+    pendingReadIds.add(entryId);
+    pendingReadMeta.set(entryId, feedId);
+    if (readFlushTimer) window.clearTimeout(readFlushTimer);
+    readFlushTimer = window.setTimeout(() => {
+      flushPendingReads();
+    }, READ_BATCH_DEBOUNCE_MS);
+  }
+
+  async function flushPendingReads({ keepalive = false } = {}) {
+    if (readFlushTimer) {
+      window.clearTimeout(readFlushTimer);
+      readFlushTimer = 0;
+    }
+    if (pendingReadIds.size === 0) return;
+
+    const ids = Array.from(pendingReadIds);
+    const meta = new Map(ids.map((id) => [id, pendingReadMeta.get(id) || ""]));
+    pendingReadIds.clear();
+    for (const id of ids) pendingReadMeta.delete(id);
+
+    if (keepalive) {
+      try {
+        fetch("/api/entries/read", {
+          method: "POST",
+          keepalive: true,
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ entry_ids: ids, is_read: true }),
+        }).catch(() => {});
+      } catch (_) {}
+      return;
+    }
+
+    try {
+      const res = await api("/api/entries/read", {
+        method: "POST",
+        body: { entry_ids: ids, is_read: true },
+      });
+      if (pendingReadIds.size === 0) applyCounts(res.counts);
+    } catch (err) {
+      for (const id of ids) {
+        const article = qs(`.entry[data-entry-id="${CSS.escape(id)}"]`);
+        if (article && article.dataset.read === "true") {
+          updateEntryReadDom(article, false);
+          adjustUnreadCountsOptimistic(meta.get(id) || article.dataset.feedId, 1);
+        }
+      }
+      toast(err.message, { type: "error" });
+    }
+  }
+
+  async function toggleEntryRead(article, forceRead = null, { fromUserToggle = false } = {}) {
     const entryId = article?.dataset.entryId;
     if (!entryId) return;
     const currentlyRead = article.dataset.read === "true";
     const targetRead = forceRead === null ? !currentlyRead : forceRead;
     if (targetRead === currentlyRead) return;
+
+    cancelPendingRead(entryId);
+
+    if (fromUserToggle) {
+      setKeepUnread(article, !targetRead);
+    }
+
+    const delta = targetRead ? -1 : 1;
     updateEntryReadDom(article, targetRead);
+    adjustUnreadCountsOptimistic(article.dataset.feedId, delta);
+
     try {
       const res = await api("/api/entries/read", {
         method: "POST",
@@ -555,15 +779,67 @@
       applyCounts(res.counts);
     } catch (err) {
       updateEntryReadDom(article, currentlyRead);
+      adjustUnreadCountsOptimistic(article.dataset.feedId, -delta);
+      if (fromUserToggle) {
+        setKeepUnread(article, !currentlyRead);
+      }
       toast(err.message, { type: "error" });
+    }
+  }
+
+  function applyFullTextMode(article, btn, bodyEl, mode, html) {
+    // XSS-SAFETY: Both cached original HTML and extracted full_text_html come from server-sanitized `SanitizedHtml`.
+    if (bodyEl && typeof html === "string") {
+      bodyEl.innerHTML = html;
+    }
+    const showingFull = mode === "full";
+    article.dataset.bodyMode = showingFull ? "full" : "feed";
+    article.classList.toggle("is-showing-full-text", showingFull);
+    if (btn) {
+      btn.textContent = showingFull ? "Show original" : "Show full text";
+      btn.classList.toggle("is-active", showingFull);
     }
   }
 
   async function fetchEntryFullText(article, triggerBtn = null) {
     const entryId = article?.dataset.entryId;
     if (!entryId) return;
+    if (fullTextInFlight.has(article)) return;
+
     const btn = triggerBtn || qs('[data-action="full-text"]', article);
     const bodyEl = qs(".entry-body", article);
+    if (!bodyEl) return;
+
+    const cached = entryBodyCache.get(article);
+    if (cached && cached.fullTextHtml) {
+      const nextMode = cached.showing === "full" ? "original" : "full";
+      cached.showing = nextMode;
+      applyFullTextMode(
+        article,
+        btn,
+        bodyEl,
+        nextMode,
+        nextMode === "full" ? cached.fullTextHtml : cached.originalHtml
+      );
+      toast(nextMode === "full" ? "Showing full article" : "Showing original feed content", {
+        duration: 2000,
+      });
+      return;
+    }
+
+    if (article.dataset.hasFullText === "true" && !cached) {
+      toast("Full article is already loaded for this entry", { duration: 2500 });
+      return;
+    }
+
+    if (!article.dataset.url) {
+      toast("This entry has no URL to extract", { type: "error" });
+      return;
+    }
+
+    const originalHtml = bodyEl.innerHTML;
+    const prevBtnText = btn?.textContent || "Full text";
+    fullTextInFlight.add(article);
     if (btn) {
       btn.disabled = true;
       btn.textContent = "Extracting…";
@@ -572,17 +848,22 @@
       const res = await api(`/api/entries/${encodeURIComponent(entryId)}/full-text`, {
         method: "POST",
       });
-      if (bodyEl && res.full_text_html) {
-        // XSS-SAFETY: API returns `ammonia`-sanitized `SanitizedHtml` from `ferss-core`.
-        bodyEl.innerHTML = res.full_text_html;
+      if (!res || !res.full_text_html) {
+        throw new Error("Extractor returned empty article content");
       }
+      entryBodyCache.set(article, {
+        originalHtml,
+        fullTextHtml: res.full_text_html,
+        showing: "full",
+      });
       article.dataset.hasFullText = "true";
-      if (btn) btn.textContent = "Full text loaded";
-      toast("Full article extracted");
+      applyFullTextMode(article, btn, bodyEl, "full", res.full_text_html);
+      toast("Full article extracted (press f to toggle original)", { duration: 3000 });
     } catch (err) {
-      if (btn) btn.textContent = "Full text";
+      if (btn) btn.textContent = prevBtnText;
       toast(`Full-text failed: ${err.message}`, { type: "error" });
     } finally {
+      fullTextInFlight.delete(article);
       if (btn) btn.disabled = false;
     }
   }
@@ -601,6 +882,8 @@
   async function markAllRead() {
     const container = qs("#stream-container");
     if (!container) return;
+    await flushPendingReads();
+
     const scope = currentScopeSpec();
     const fetchedAtLte = Number(container.dataset.snapshotAt || Date.now());
     try {
@@ -611,8 +894,12 @@
       applyCounts(res.counts);
       const affected = res.affected_entry_ids || [];
       for (const id of affected) {
+        cancelPendingRead(id);
         const article = qs(`.entry[data-entry-id="${CSS.escape(id)}"]`);
-        if (article) updateEntryReadDom(article, true);
+        if (article) {
+          setKeepUnread(article, false);
+          updateEntryReadDom(article, true);
+        }
       }
       if (affected.length === 0) {
         toast("Nothing to mark read");
@@ -622,12 +909,14 @@
           duration: 6000,
           onAction: async () => {
             try {
+              for (const id of affected) cancelPendingRead(id);
               const undoRes = await api("/api/entries/read", {
                 method: "POST",
                 body: { entry_ids: affected, is_read: false },
               });
               applyCounts(undoRes.counts);
               for (const id of affected) {
+                cancelPendingRead(id);
                 const article = qs(`.entry[data-entry-id="${CSS.escape(id)}"]`);
                 if (article) updateEntryReadDom(article, false);
               }
@@ -643,10 +932,10 @@
     }
   }
 
-  async function loadMoreEntries(btn) {
+  async function loadMoreEntries(btn = qs("#btn-load-more")) {
     const container = qs("#stream-container");
     const list = qs("#entries-list");
-    if (!container || !list || !btn) return;
+    if (!container || !list || !btn || isLoadingMore) return;
     const offset = btn.dataset.nextOffset || "0";
     const params = new URLSearchParams({
       scope: currentScopeSpec(),
@@ -655,6 +944,7 @@
       sort: container.dataset.sort || "newest",
       offset,
     });
+    isLoadingMore = true;
     btn.disabled = true;
     btn.textContent = "Loading…";
     try {
@@ -668,12 +958,510 @@
         btn.disabled = false;
         btn.textContent = "Load more entries";
       } else {
+        if (loadMoreObserver) {
+          loadMoreObserver.disconnect();
+          loadMoreObserver = null;
+        }
         btn.closest(".load-more-wrap")?.remove();
       }
     } catch (err) {
       btn.disabled = false;
       btn.textContent = "Load more entries";
       toast(err.message, { type: "error" });
+    } finally {
+      isLoadingMore = false;
+    }
+  }
+
+  function initInfiniteScroll() {
+    const btn = qs("#btn-load-more");
+    const pane = qs("#main-content");
+    if (!btn || !pane || typeof window.IntersectionObserver !== "function") return;
+    loadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            loadMoreEntries(btn);
+            break;
+          }
+        }
+      },
+      {
+        root: pane,
+        rootMargin: "300px 0px",
+        threshold: 0,
+      }
+    );
+    loadMoreObserver.observe(btn);
+  }
+
+  /* Stream Navigation & Scroll-to-Mark-Read Engine */
+  function getStreamContainer() {
+    return qs("#stream-container");
+  }
+
+  function getStreamView() {
+    return getStreamContainer()?.dataset.view || "expanded";
+  }
+
+  function getReadingPane() {
+    return qs("#main-content");
+  }
+
+  function getEntries() {
+    const list = qs("#entries-list");
+    return list ? qsa(".entry", list) : [];
+  }
+
+  function getActiveEntry(entries = getEntries()) {
+    return entries.find((el) => el.classList.contains("is-active")) || null;
+  }
+
+  function setEntryExpanded(article, expanded) {
+    if (!article) return;
+    const expandable = qs(".entry-expandable", article);
+    if (!expandable) return;
+    article.dataset.expanded = String(expanded);
+    article.classList.toggle("is-expanded", expanded);
+    article.classList.toggle("is-collapsed", !expanded);
+    expandable.hidden = !expanded;
+  }
+
+  function collapseOtherEntries(entries, exceptArticle) {
+    for (const el of entries) {
+      if (el !== exceptArticle && el.dataset.expanded === "true") {
+        setEntryExpanded(el, false);
+      }
+    }
+  }
+
+  function setActiveEntry(target, entries = getEntries()) {
+    for (const el of entries) {
+      if (el === target) el.classList.add("is-active");
+      else el.classList.remove("is-active");
+    }
+  }
+
+  function suppressScrollRead(durationMs = SUPPRESS_SCROLL_MS) {
+    suppressScrollReadUntil = Date.now() + durationMs;
+  }
+
+  function scrollEntryIntoView(article, { alignTop = true } = {}) {
+    const pane = getReadingPane();
+    if (!pane || !article) return;
+    const paneRect = pane.getBoundingClientRect();
+    const rect = article.getBoundingClientRect();
+    if (alignTop || rect.top < paneRect.top) {
+      const targetTop = Math.max(0, pane.scrollTop + (rect.top - paneRect.top) - SCROLL_TOP_MARGIN_PX);
+      pane.scrollTo({ top: targetTop, behavior: "auto" });
+    } else if (rect.bottom > paneRect.bottom) {
+      const targetTop = pane.scrollTop + (rect.bottom - paneRect.bottom) + SCROLL_TOP_MARGIN_PX;
+      pane.scrollTo({ top: targetTop, behavior: "auto" });
+    }
+  }
+
+  function maybeAutoLoadMore(entries, targetIndex) {
+    if (entries.length - 1 - targetIndex <= LOAD_MORE_LOOKAHEAD) {
+      const btn = qs("#btn-load-more");
+      if (btn) loadMoreEntries(btn);
+    }
+  }
+
+  function navigateEntry(delta, { expand = true, markRead = true } = {}) {
+    if (!getStreamContainer()) return;
+    const entries = getEntries();
+    if (entries.length === 0) return;
+
+    const view = getStreamView();
+    const current = getActiveEntry(entries);
+    const currentIdx = current ? entries.indexOf(current) : -1;
+
+    let targetIdx;
+    if (currentIdx === -1) {
+      targetIdx = delta >= 0 ? 0 : entries.length - 1;
+    } else {
+      targetIdx = Math.max(0, Math.min(entries.length - 1, currentIdx + delta));
+    }
+
+    const target = entries[targetIdx];
+    const shouldSuppress = delta < 0 || !markRead;
+    if (shouldSuppress) suppressScrollRead();
+
+    setActiveEntry(target, entries);
+
+    if (view === "list" && expand) {
+      collapseOtherEntries(entries, target);
+      setEntryExpanded(target, true);
+    }
+
+    scrollEntryIntoView(target, { alignTop: expand || view === "expanded" });
+
+    if (markRead) {
+      queueMarkRead(target);
+    }
+
+    if (delta > 0) {
+      maybeAutoLoadMore(entries, targetIdx);
+    }
+  }
+
+  function spaceScroll(direction) {
+    if (!getStreamContainer()) return;
+    const entries = getEntries();
+    const pane = getReadingPane();
+    if (entries.length === 0 || !pane) return;
+
+    const view = getStreamView();
+    const active = getActiveEntry(entries);
+    if (!active) {
+      navigateEntry(direction > 0 ? 1 : -1, { expand: true, markRead: true });
+      return;
+    }
+
+    if (direction > 0 && view === "list" && active.dataset.expanded !== "true") {
+      collapseOtherEntries(entries, active);
+      setEntryExpanded(active, true);
+      scrollEntryIntoView(active, { alignTop: true });
+      queueMarkRead(active);
+      return;
+    }
+
+    const paneRect = pane.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    const baseStep = Math.max(120, Math.floor(pane.clientHeight * SCROLL_STEP_RATIO));
+
+    if (direction > 0) {
+      const atEntryBottom = activeRect.bottom <= paneRect.bottom + BOTTOM_EPSILON_PX;
+      const atPaneBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2;
+      if (atEntryBottom || atPaneBottom) {
+        const idx = entries.indexOf(active);
+        if (idx < entries.length - 1) {
+          navigateEntry(1, { expand: true, markRead: true });
+        } else {
+          maybeAutoLoadMore(entries, idx);
+        }
+        return;
+      }
+      const distanceToBottom = activeRect.bottom - paneRect.bottom + 8;
+      const step = Math.min(baseStep, Math.max(1, distanceToBottom));
+      pane.scrollTo({ top: pane.scrollTop + step, behavior: "auto" });
+      return;
+    }
+
+    const atEntryTop = activeRect.top >= paneRect.top - TOP_EPSILON_PX;
+    const atPaneTop = pane.scrollTop <= 2;
+    suppressScrollRead();
+    if (atEntryTop || atPaneTop) {
+      const idx = entries.indexOf(active);
+      if (idx > 0) {
+        navigateEntry(-1, { expand: true, markRead: true });
+      }
+      return;
+    }
+    const distanceToTop = paneRect.top - activeRect.top + SCROLL_TOP_MARGIN_PX;
+    const step = Math.min(baseStep, Math.max(1, distanceToTop));
+    pane.scrollTo({ top: Math.max(0, pane.scrollTop - step), behavior: "auto" });
+  }
+
+  function toggleActiveEntryExpanded() {
+    if (!getStreamContainer() || getStreamView() !== "list") return;
+    const entries = getEntries();
+    const active = getActiveEntry(entries);
+    if (!active) return;
+
+    const willExpand = active.dataset.expanded !== "true";
+    setEntryExpanded(active, willExpand);
+    if (willExpand) {
+      scrollEntryIntoView(active, { alignTop: true });
+      queueMarkRead(active);
+    }
+  }
+
+  function openActiveEntryOriginal() {
+    if (!getStreamContainer()) return;
+    const active = getActiveEntry();
+    if (!active) return;
+    const url = active.dataset.url;
+    if (!url) {
+      toast("This entry has no original URL", { type: "info", duration: 2500 });
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  function switchViewMode(mode) {
+    if (!getStreamContainer() || getStreamView() === mode) return;
+    const link = qs(`[data-view-link="${mode}"]`);
+    if (link && link.href) {
+      flushPendingReads({ keepalive: true });
+      window.location.assign(link.href);
+    }
+  }
+
+  function handleExpandedScroll() {
+    const container = getStreamContainer();
+    if (!container || container.dataset.view !== "expanded") return;
+    if (Date.now() < suppressScrollReadUntil) return;
+
+    const pane = getReadingPane();
+    if (!pane) return;
+    const entries = getEntries();
+    if (entries.length === 0) return;
+
+    const paneRect = pane.getBoundingClientRect();
+    const thresholdY = paneRect.top + READING_LINE_PX;
+    let candidateActive = null;
+
+    for (const entry of entries) {
+      const rect = entry.getBoundingClientRect();
+      if (rect.top <= thresholdY) {
+        candidateActive = entry;
+        queueMarkRead(entry);
+      } else {
+        break;
+      }
+    }
+
+    if (candidateActive && !candidateActive.classList.contains("is-active")) {
+      setActiveEntry(candidateActive, entries);
+    }
+  }
+
+  function initScrollTracking() {
+    const pane = getReadingPane();
+    if (!pane || !getStreamContainer()) return;
+
+    pane.addEventListener(
+      "scroll",
+      () => {
+        if (scrollRafId) return;
+        scrollRafId = window.requestAnimationFrame(() => {
+          scrollRafId = 0;
+          handleExpandedScroll();
+        });
+      },
+      { passive: true }
+    );
+
+    window.addEventListener("pagehide", () => flushPendingReads({ keepalive: true }));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingReads({ keepalive: true });
+      }
+    });
+  }
+
+  /* `g` Chord Indicator & Navigation */
+  function showChordIndicator(text) {
+    const el = qs("#chord-indicator");
+    if (!el) return;
+    el.textContent = "";
+    const kbd = document.createElement("kbd");
+    kbd.textContent = "g";
+    const span = document.createElement("span");
+    span.textContent = text;
+    el.append(kbd, span);
+    el.hidden = false;
+  }
+
+  function clearChord() {
+    pendingChord = null;
+    if (chordTimer) {
+      window.clearTimeout(chordTimer);
+      chordTimer = 0;
+    }
+    const el = qs("#chord-indicator");
+    if (el) el.hidden = true;
+  }
+
+  function startGChord() {
+    clearChord();
+    pendingChord = "g";
+    showChordIndicator("→ h Home · a All Items");
+    chordTimer = window.setTimeout(clearChord, CHORD_TIMEOUT_MS);
+  }
+
+  /* Keyboard Shortcut Dispatcher */
+  function isEditableElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return Boolean(
+      el.closest('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')
+    );
+  }
+
+  function closeOpenSettingsPopovers() {
+    let closed = false;
+    for (const details of qsa("details.settings-popover[open]")) {
+      details.open = false;
+      closed = true;
+    }
+    return closed;
+  }
+
+  function handleEscape() {
+    clearChord();
+    if (activeOpenModal()) {
+      closeModals();
+      return;
+    }
+    if (closeOpenSettingsPopovers()) return;
+    const shell = qs(".app-shell");
+    if (shell?.classList.contains("sidebar-open-mobile")) {
+      closeMobileSidebar();
+      return;
+    }
+    const active = document.activeElement;
+    if (active && isEditableElement(active) && typeof active.blur === "function") {
+      active.blur();
+    }
+  }
+
+  function handleKeydown(event) {
+    if (event.isComposing) return;
+
+    if (event.key === "Escape") {
+      handleEscape();
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isEditableElement(event.target) || isEditableElement(document.activeElement)) {
+      clearChord();
+      return;
+    }
+
+    const openModalEl = activeOpenModal();
+    if (openModalEl) {
+      if (event.key === "?" && openModalEl.id === "help-modal") {
+        event.preventDefault();
+        closeModals();
+      }
+      return;
+    }
+
+    const key = event.key;
+    if (pendingChord === "g") {
+      clearChord();
+      if (key === "h" && !event.shiftKey) {
+        event.preventDefault();
+        flushPendingReads({ keepalive: true });
+        window.location.assign("/");
+        return;
+      }
+      if (key === "a" && !event.shiftKey) {
+        event.preventDefault();
+        flushPendingReads({ keepalive: true });
+        window.location.assign("/stream/all");
+        return;
+      }
+    }
+
+    /* Global shortcuts (active on Overview, Stream, and Search pages) */
+    if (key === "?") {
+      event.preventDefault();
+      const help = qs("#help-modal");
+      if (help && !help.hidden) closeModals();
+      else openModal("help-modal");
+      return;
+    }
+    if (key === "g" && !event.shiftKey) {
+      event.preventDefault();
+      startGChord();
+      return;
+    }
+    if (key === "/" && !event.shiftKey) {
+      const searchInput = qs("#search-input");
+      if (searchInput) {
+        event.preventDefault();
+        searchInput.focus();
+        searchInput.select();
+      }
+      return;
+    }
+    if (key === "u" && !event.shiftKey) {
+      event.preventDefault();
+      toggleSidebar();
+      return;
+    }
+    if (key === "a" && !event.shiftKey) {
+      event.preventDefault();
+      openSubscribeModal();
+      return;
+    }
+    if (key === "r" && !event.shiftKey) {
+      event.preventDefault();
+      refreshCurrent();
+      return;
+    }
+
+    /* Stream-only shortcuts */
+    if (!getStreamContainer()) return;
+
+    if (key === "j" && !event.shiftKey) {
+      event.preventDefault();
+      navigateEntry(1, { expand: true, markRead: true });
+      return;
+    }
+    if (key === "k" && !event.shiftKey) {
+      event.preventDefault();
+      navigateEntry(-1, { expand: true, markRead: true });
+      return;
+    }
+    if (key === " " || event.code === "Space") {
+      if (event.target?.closest("a, button, summary")) return;
+      event.preventDefault();
+      spaceScroll(event.shiftKey ? -1 : 1);
+      return;
+    }
+    if (key === "n" && !event.shiftKey) {
+      event.preventDefault();
+      navigateEntry(1, { expand: false, markRead: false });
+      return;
+    }
+    if (key === "p" && !event.shiftKey) {
+      event.preventDefault();
+      navigateEntry(-1, { expand: false, markRead: false });
+      return;
+    }
+    if ((key === "o" || key === "Enter") && !event.shiftKey) {
+      if (key === "Enter" && event.target?.closest("a, button, summary")) return;
+      event.preventDefault();
+      toggleActiveEntryExpanded();
+      return;
+    }
+    if (key === "m" && !event.shiftKey) {
+      event.preventDefault();
+      const active = getActiveEntry();
+      if (active) toggleEntryRead(active, null, { fromUserToggle: true });
+      return;
+    }
+    if (key === "v" && !event.shiftKey) {
+      event.preventDefault();
+      openActiveEntryOriginal();
+      return;
+    }
+    if (key === "f" && !event.shiftKey) {
+      event.preventDefault();
+      const active = getActiveEntry();
+      if (active) fetchEntryFullText(active);
+      return;
+    }
+    if (key === "A" || (key === "a" && event.shiftKey)) {
+      event.preventDefault();
+      markAllRead();
+      return;
+    }
+    if (key === "1" && !event.shiftKey) {
+      event.preventDefault();
+      switchViewMode("expanded");
+      return;
+    }
+    if (key === "2" && !event.shiftKey) {
+      event.preventDefault();
+      switchViewMode("list");
     }
   }
 
@@ -697,7 +1485,7 @@
         const article = actionBtn.closest(".entry");
         if (actionBtn.dataset.action === "toggle-read") {
           event.preventDefault();
-          toggleEntryRead(article);
+          toggleEntryRead(article, null, { fromUserToggle: true });
           return;
         }
         if (actionBtn.dataset.action === "full-text") {
@@ -713,27 +1501,15 @@
         const expandable = qs(".entry-expandable", article);
         if (!article || !expandable) return;
         const willExpand = article.dataset.expanded !== "true";
-        article.dataset.expanded = String(willExpand);
-        article.classList.toggle("is-expanded", willExpand);
-        article.classList.toggle("is-collapsed", !willExpand);
-        expandable.hidden = !willExpand;
-        for (const el of qsa(".entry.is-active")) el.classList.remove("is-active");
-        article.classList.add("is-active");
-        if (willExpand && article.dataset.read !== "true") {
-          toggleEntryRead(article, true);
+        setEntryExpanded(article, willExpand);
+        setActiveEntry(article);
+        if (willExpand) {
+          queueMarkRead(article);
         }
       }
     });
 
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        closeModals();
-        const active = document.activeElement;
-        if (active && active.id === "search-input") {
-          active.blur();
-        }
-      }
-    });
+    document.addEventListener("keydown", handleKeydown);
   }
 
   function initButtons() {
@@ -763,18 +1539,15 @@
     api,
     toast,
     applyCounts,
-    toggleTheme,
-    toggleSidebar,
-    openModal,
-    closeModals,
-    openSubscribeModal,
     refreshCurrent,
-    refreshAll,
     markAllRead,
     toggleEntryRead,
-    updateEntryReadDom,
+    queueMarkRead,
+    flushPendingReads,
     fetchEntryFullText,
     loadMoreEntries,
+    navigateEntry,
+    spaceScroll,
   };
 
   applySidebarInitialState();
@@ -782,4 +1555,6 @@
   initSubscribeFlow();
   initFolderAndFeedControls();
   initDelegatedInteractions();
+  initScrollTracking();
+  initInfiniteScroll();
 })();
