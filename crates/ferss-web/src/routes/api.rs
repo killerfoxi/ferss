@@ -272,6 +272,8 @@ pub struct DeletedResponse {
     pub deleted: bool,
     /// Deleted resource identifier.
     pub id: String,
+    /// Updated sidebar summary counts after deletion.
+    pub counts: SidebarSummary,
 }
 
 /// Unsubscribes from a feed (`DELETE /api/feeds/{id}`).
@@ -287,9 +289,11 @@ pub async fn delete_feed(
         .store()
         .unsubscribe_feed(feed_id, UnixMillis::now())
         .await?;
+    let counts = state.store().sidebar_summary().await?;
     Ok(Json(DeletedResponse {
         deleted: true,
         id: feed_id.to_string(),
+        counts,
     }))
 }
 
@@ -409,9 +413,11 @@ pub async fn delete_folder(
         .store()
         .delete_folder(folder_id, UnixMillis::now())
         .await?;
+    let counts = state.store().sidebar_summary().await?;
     Ok(Json(DeletedResponse {
         deleted: true,
         id: folder_id.to_string(),
+        counts,
     }))
 }
 

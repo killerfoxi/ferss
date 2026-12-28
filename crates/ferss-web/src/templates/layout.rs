@@ -1,8 +1,8 @@
 //! Shared document shell, top toolbar, collapsible sidebar, modals, and error page.
 
 use ferss_core::{
-    FeedId, FeedOverview, FolderId, FolderOverview, ReadFilter, SidebarSummary, SortOrder,
-    StreamScope, StreamViewMode, UiPreferences,
+    ArticleUrl, FeedId, FeedOverview, FolderId, FolderOverview, ReadFilter, SidebarSummary,
+    SortOrder, StreamScope, StreamViewMode, UiPreferences,
 };
 use maud::{DOCTYPE, Html, html};
 
@@ -105,6 +105,9 @@ pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
                 (subscribe_modal(ctx.summary))
                 (settings_modal(ctx.preferences))
                 (help_modal())
+                (rename_modal())
+                (confirm_modal())
+                (sidebar_context_menu())
                 div #chord-indicator.chord-indicator hidden aria-live="polite" {}
                 div #toast-container.toast-container aria-live="polite" aria-atomic="false" {}
                 script src="/assets/app.js" defer {}
@@ -440,6 +443,7 @@ fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
             data-feed-id=(feed.id)
             data-folder-id=(folder_id_attr)
             data-feed-title=(title)
+            data-site-url=[feed.site_url.as_ref().map(ArticleUrl::as_str)]
             data-unread-count=(feed_ov.unread_count)
         {
             a.sidebar-feed-link.is-active[active == ActiveNav::Feed(feed.id)]
@@ -651,6 +655,70 @@ fn help_modal() -> Html {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn sidebar_context_menu() -> Html {
+    html! {
+        div #sidebar-context-menu.context-menu
+            hidden
+            role="menu"
+            aria-label="Sidebar actions"
+        {}
+    }
+}
+
+const fn rename_modal() -> Html {
+    html! {
+        div #rename-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="rename-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card {
+                div.modal-header {
+                    h2 #rename-modal-title { "Rename" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close modal" { "×" }
+                }
+                div.modal-body {
+                    form #rename-form.stack-form {
+                        div.field-row {
+                            label #rename-label.field-label for="rename-input" { "Name" }
+                            input #rename-input.input
+                                type="text"
+                                name="name"
+                                maxlength="120"
+                                autocomplete="off";
+                        }
+                        p #rename-hint.modal-hint hidden {}
+                        div #rename-error.form-error hidden role="alert" {}
+                        div.modal-footer {
+                            button.btn type="button" data-close-modal { "Cancel" }
+                            button #btn-rename-submit.btn.btn-primary type="submit" { "Save" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn confirm_modal() -> Html {
+    html! {
+        div #confirm-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card {
+                div.modal-header {
+                    h2 #confirm-modal-title { "Confirm" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close modal" { "×" }
+                }
+                div.modal-body {
+                    p #confirm-modal-message.modal-hint {}
+                    div #confirm-error.form-error hidden role="alert" {}
+                    div.modal-footer {
+                        button.btn type="button" data-close-modal { "Cancel" }
+                        button #btn-confirm-submit.btn.btn-danger type="button" { "Confirm" }
                     }
                 }
             }

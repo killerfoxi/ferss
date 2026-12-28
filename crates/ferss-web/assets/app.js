@@ -22,6 +22,10 @@
 
   const qs = (sel, root = document) => root.querySelector(sel);
   const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const closestEl = (target, sel) => {
+    const el = target instanceof Element ? target : target?.parentElement;
+    return el ? el.closest(sel) : null;
+  };
   const CSRF_TOKEN = qs('meta[name="csrf-token"]')?.getAttribute("content") || "";
 
   /* Ephemeral per-entry state for Full Text toggle & in-flight deduplication */
@@ -334,9 +338,17 @@
     } catch (_) {}
   }
 
+  /* Pending callbacks for reusable rename & confirm modals */
+  let renameSubmitHandler = null;
+  let confirmSubmitHandler = null;
+
+  /* Sidebar context menu state */
+  let contextMenuTrigger = null;
+
   /* Modals */
   function openModal(id, { focusSelector = null } = {}) {
     clearChord();
+    closeContextMenu();
     closeModals();
     const modal = qs(`#${id}`);
     if (!modal) return;
@@ -351,6 +363,144 @@
     for (const modal of qsa(".modal")) {
       modal.hidden = true;
     }
+    renameSubmitHandler = null;
+    confirmSubmitHandler = null;
+  }
+
+  function openRenameModal({
+    title,
+    label,
+    value,
+    required = true,
+    hint = "",
+    placeholder = "",
+    onSubmit,
+  }) {
+    const titleEl = qs("#rename-modal-title");
+    const labelEl = qs("#rename-label");
+    const inputEl = qs("#rename-input");
+    const hintEl = qs("#rename-hint");
+    const errEl = qs("#rename-error");
+    const submitBtn = qs("#btn-rename-submit");
+    if (!inputEl) return;
+
+    if (titleEl) titleEl.textContent = title;
+    if (labelEl) labelEl.textContent = label;
+    inputEl.value = value || "";
+    inputEl.required = required;
+    inputEl.placeholder = placeholder;
+    if (hintEl) {
+      hintEl.textContent = hint;
+      hintEl.hidden = !hint;
+    }
+    hideFormError(errEl);
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Save";
+    }
+
+    openModal("rename-modal", { focusSelector: "#rename-input" });
+    renameSubmitHandler = onSubmit;
+    inputEl.select();
+  }
+
+  function openConfirmModal({ title, message, confirmLabel = "Confirm", onConfirm }) {
+    const titleEl = qs("#confirm-modal-title");
+    const msgEl = qs("#confirm-modal-message");
+    const errEl = qs("#confirm-error");
+    const submitBtn = qs("#btn-confirm-submit");
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    hideFormError(errEl);
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = confirmLabel;
+    }
+
+    openModal("confirm-modal", { focusSelector: ".modal-footer [data-close-modal]" });
+    confirmSubmitHandler = onConfirm;
+  }
+
+  function initReusableModals() {
+    const renameForm = qs("#rename-form");
+    if (renameForm) {
+      let renameInFlight = false;
+      renameForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const handler = renameSubmitHandler;
+        if (renameInFlight || typeof handler !== "function") return;
+        const inputEl = qs("#rename-input");
+        const errEl = qs("#rename-error");
+        const submitBtn = qs("#btn-rename-submit");
+        hideFormError(errEl);
+        const value = inputEl ? inputEl.value.trim() : "";
+        if (inputEl?.required && !value) {
+          showFormError(errEl, "Please enter a name.");
+          inputEl.focus();
+          return;
+        }
+        renameInFlight = true;
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Saving…";
+        }
+        try {
+          await handler(value);
+          closeModals();
+        } catch (err) {
+          showFormError(errEl, err.message);
+        } finally {
+          renameInFlight = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "Save";
+          }
+        }
+      });
+    }
+
+    const confirmBtn = qs("#btn-confirm-submit");
+    if (confirmBtn) {
+      const prevDefaultLabel = confirmBtn.textContent || "Confirm";
+      let confirmInFlight = false;
+      confirmBtn.addEventListener("click", async () => {
+        const handler = confirmSubmitHandler;
+        if (confirmInFlight || confirmBtn.disabled || typeof handler !== "function") return;
+        const errEl = qs("#confirm-error");
+        hideFormError(errEl);
+        const label = confirmBtn.textContent || prevDefaultLabel;
+        confirmInFlight = true;
+        confirmBtn.disabled = true;
+        try {
+          await handler();
+          closeModals();
+        } catch (err) {
+          showFormError(errEl, err.message);
+        } finally {
+          confirmInFlight = false;
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = label;
+        }
+      });
+    }
+  }
+
+  function isContextMenuOpen() {
+    const menu = qs("#sidebar-context-menu");
+    return Boolean(menu && !menu.hidden);
+  }
+
+  function closeContextMenu({ restoreFocus = false } = {}) {
+    const menu = qs("#sidebar-context-menu");
+    if (!menu || menu.hidden) return false;
+    menu.hidden = true;
+    menu.textContent = "";
+    const trigger = contextMenuTrigger;
+    contextMenuTrigger = null;
+    if (restoreFocus && trigger && typeof trigger.focus === "function" && trigger.isConnected) {
+      trigger.focus();
+    }
+    return true;
   }
 
   function activeOpenModal() {
@@ -1388,6 +1538,7 @@
   }
 
   function handleEscape() {
+    if (closeContextMenu({ restoreFocus: true })) return true;
     clearChord();
     if (activeOpenModal()) {
       closeModals();
@@ -1429,6 +1580,8 @@
       }
       return;
     }
+
+    if (isContextMenuOpen()) return;
 
     const key = event.key;
     if (pendingChord === "g") {
@@ -1750,11 +1903,6 @@
     let pendingOpenZone = null;
     let autoOpenTimer = 0;
 
-    const closestEl = (target, sel) => {
-      const el = target instanceof Element ? target : target?.parentElement;
-      return el ? el.closest(sel) : null;
-    };
-
     const folderDropPosition = (targetFolder, clientY) => {
       const refEl = targetFolder.querySelector("summary.sidebar-folder-summary") || targetFolder;
       const rect = refEl.getBoundingClientRect();
@@ -2048,12 +2196,383 @@
     });
   }
 
+  function initSidebarContextMenu() {
+    const sidebar = qs("#sidebar");
+    const menu = qs("#sidebar-context-menu");
+    if (!sidebar || !menu) return;
+
+    const foldersDeletingInFlight = new Set();
+    const enabledItems = () => qsa(".context-menu-item:not(:disabled)", menu);
+
+    function appendSeparator() {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-sep";
+      sep.setAttribute("role", "separator");
+      menu.appendChild(sep);
+    }
+
+    function appendItem({ label, disabled = false, danger = false, onSelect }) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = danger ? "context-menu-item is-danger" : "context-menu-item";
+      btn.setAttribute("role", "menuitem");
+      btn.textContent = label;
+      btn.disabled = disabled;
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (disabled) return;
+        closeContextMenu();
+        onSelect();
+      });
+      menu.appendChild(btn);
+    }
+
+    function showMenuAt(clientX, clientY, triggerEl) {
+      clearChord();
+      contextMenuTrigger = triggerEl || null;
+      menu.hidden = false;
+      menu.style.visibility = "hidden";
+      menu.style.left = "0px";
+      menu.style.top = "0px";
+      const rect = menu.getBoundingClientRect();
+      const pad = 8;
+      const x = Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad));
+      const y = Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad));
+      menu.style.left = `${x}px`;
+      menu.style.top = `${y}px`;
+      menu.style.visibility = "";
+      const items = enabledItems();
+      if (items.length > 0) items[0].focus();
+    }
+
+    function markScopeWithSnapshot(scope) {
+      const container = getStreamContainer();
+      const fetchedAtLte =
+        container && currentScopeSpec() === scope
+          ? Number(container.dataset.snapshotAt) || Date.now()
+          : Date.now();
+      markScopeRead(scope, fetchedAtLte);
+    }
+
+    function openFolderMenu(folderEl, event) {
+      const folderId = folderEl.dataset.folderId || "";
+      if (!folderId) return;
+      const labelEl = qs("summary.sidebar-folder-summary .sidebar-label", folderEl);
+      const folderName = folderEl.dataset.dropFolderName || labelEl?.textContent?.trim() || "Folder";
+      const unreadCount = Number.parseInt(folderEl.dataset.unreadCount || "0", 10) || 0;
+      const triggerLink = qs("a.sidebar-folder-link", folderEl) || folderEl;
+
+      menu.textContent = "";
+      appendItem({
+        label: "Mark folder as read",
+        disabled: unreadCount <= 0,
+        onSelect: () => markScopeWithSnapshot(`folder:${folderId}`),
+      });
+      appendItem({
+        label: "Rename folder…",
+        onSelect: () => {
+          openRenameModal({
+            title: "Rename folder",
+            label: "Folder name",
+            value: folderName,
+            required: true,
+            onSubmit: async (name) => {
+              const res = await api(`/api/folders/${encodeURIComponent(folderId)}`, {
+                method: "PATCH",
+                body: { name },
+              });
+              const nextName = res?.folder?.name || name;
+              if (labelEl) labelEl.textContent = nextName;
+              folderEl.dataset.dropFolderName = nextName;
+              const escapedId = CSS.escape(folderId);
+              const subOpt = qs(`#subscribe-folder option[value="${escapedId}"]`);
+              if (subOpt) subOpt.textContent = nextName;
+              const feedOpt = qs(`#feed-folder-select option[value="${escapedId}"]`);
+              if (feedOpt) feedOpt.textContent = nextName;
+              for (const link of qsa(`td.folder-cell a[href="/stream/folder/${escapedId}"]`)) {
+                link.textContent = nextName;
+              }
+              const container = getStreamContainer();
+              if (container?.dataset.scope === "folder" && container.dataset.scopeId === folderId) {
+                const heading = qs(".stream-header .page-title");
+                if (heading) heading.textContent = nextName;
+                const renameInput = qs("#folder-rename-input");
+                if (renameInput) renameInput.value = nextName;
+                document.title = `${nextName} — ferss`;
+              }
+              toast("Folder renamed");
+            },
+          });
+        },
+      });
+      appendSeparator();
+      appendItem({
+        label: "Delete folder (move feeds to Uncategorized)",
+        disabled: foldersDeletingInFlight.has(folderId),
+        danger: true,
+        onSelect: async () => {
+          if (foldersDeletingInFlight.has(folderId)) return;
+          foldersDeletingInFlight.add(folderId);
+          folderEl.setAttribute("aria-busy", "true");
+          try {
+            const res = await api(`/api/folders/${encodeURIComponent(folderId)}`, {
+              method: "DELETE",
+            });
+            const folderFeedList = qs("[data-folder-feed-list]", folderEl);
+            const uncatList = qs('[data-folder-feed-list=""]', sidebar);
+            if (folderFeedList && uncatList) {
+              for (const feedEl of qsa("li.sidebar-feed", folderFeedList)) {
+                insertFeedSorted(uncatList, feedEl);
+                feedEl.dataset.folderId = "";
+              }
+            }
+            syncUncategorizedEmptyState();
+            const folderList = folderEl.closest("[data-folder-list]");
+            folderEl.remove();
+            if (folderList && !folderList.querySelector("details.sidebar-folder")) {
+              folderList.closest(".sidebar-section")?.remove();
+            }
+            const escapedId = CSS.escape(folderId);
+            qs(`#subscribe-folder option[value="${escapedId}"]`)?.remove();
+            qs(`#feed-folder-select option[value="${escapedId}"]`)?.remove();
+            for (const link of qsa(`td.folder-cell a[href="/stream/folder/${escapedId}"]`)) {
+              const muted = document.createElement("span");
+              muted.className = "muted";
+              muted.textContent = "Uncategorized";
+              link.replaceWith(muted);
+            }
+            applyCounts(res?.counts);
+            toast(`Deleted "${folderName}" — feeds moved to Uncategorized`);
+            if (window.location.pathname === `/stream/folder/${folderId}`) {
+              flushPendingReads({ keepalive: true });
+              window.location.assign("/");
+            }
+          } catch (err) {
+            toast(err.message, { type: "error" });
+          } finally {
+            foldersDeletingInFlight.delete(folderId);
+            folderEl.removeAttribute("aria-busy");
+          }
+        },
+      });
+
+      event.preventDefault();
+      showMenuAt(event.clientX, event.clientY, triggerLink);
+    }
+
+    function openFeedMenu(feedEl, event) {
+      const feedId = feedEl.dataset.feedId || "";
+      if (!feedId) return;
+      const feedTitle = feedEl.dataset.feedTitle || qs(".sidebar-label", feedEl)?.textContent?.trim() || "Feed";
+      const folderId = feedEl.dataset.folderId || "";
+      const siteUrl = feedEl.dataset.siteUrl || "";
+      const unreadCount = Number.parseInt(feedEl.dataset.unreadCount || "0", 10) || 0;
+      const feedLink = qs("a.sidebar-feed-link", feedEl) || feedEl;
+
+      menu.textContent = "";
+      appendItem({
+        label: "Mark feed as read",
+        disabled: unreadCount <= 0,
+        onSelect: () => markScopeWithSnapshot(`feed:${feedId}`),
+      });
+      appendItem({
+        label: "Refresh feed",
+        onSelect: async () => {
+          try {
+            const res = await api(`/api/feeds/${encodeURIComponent(feedId)}/refresh`, {
+              method: "POST",
+            });
+            applyCounts(res?.counts);
+            const outcome = res?.outcome;
+            if (outcome?.status === "failed") {
+              toast(`Refresh failed for "${feedTitle}": ${outcome.error || "unknown error"}`, {
+                type: "error",
+              });
+            } else {
+              const added = outcome?.entries_added || 0;
+              toast(
+                added > 0
+                  ? `Refreshed "${feedTitle}" (+${added} new)`
+                  : `"${feedTitle}" is up to date`
+              );
+            }
+          } catch (err) {
+            toast(err.message, { type: "error" });
+          }
+        },
+      });
+      appendItem({
+        label: "Rename feed…",
+        onSelect: () => {
+          openRenameModal({
+            title: "Rename feed",
+            label: "Feed title",
+            value: feedTitle,
+            required: false,
+            hint: "Leave blank to reset to original feed title",
+            onSubmit: async (val) => {
+              const res = await api(`/api/feeds/${encodeURIComponent(feedId)}`, {
+                method: "PATCH",
+                body: { custom_title: val || null },
+              });
+              const nextTitle = res?.feed?.custom_title || res?.feed?.title || val || feedTitle;
+              feedEl.dataset.feedTitle = nextTitle;
+              const labelEl = qs(".sidebar-label", feedEl);
+              if (labelEl) labelEl.textContent = nextTitle;
+              if (feedLink && feedLink.tagName === "A") {
+                feedLink.title = nextTitle;
+              }
+              if (feedEl.parentNode) {
+                insertFeedSorted(feedEl.parentNode, feedEl);
+              }
+              applyCounts(res?.counts);
+              const container = getStreamContainer();
+              if (container?.dataset.scope === "feed" && container.dataset.scopeId === feedId) {
+                const heading = qs(".stream-header .page-title");
+                if (heading) heading.textContent = nextTitle;
+                const customInput = qs("#feed-custom-title");
+                if (customInput) customInput.value = res?.feed?.custom_title || "";
+                document.title = `${nextTitle} — ferss`;
+              }
+              toast("Feed renamed");
+            },
+          });
+        },
+      });
+
+      if (folderId) {
+        appendItem({
+          label: "Remove from folder",
+          onSelect: async () => {
+            try {
+              const res = await api(`/api/feeds/${encodeURIComponent(feedId)}`, {
+                method: "PATCH",
+                body: { folder_id: null },
+              });
+              const uncatList = qs('[data-folder-feed-list=""]', sidebar);
+              if (uncatList) {
+                insertFeedSorted(uncatList, feedEl);
+              }
+              feedEl.dataset.folderId = "";
+              syncUncategorizedEmptyState();
+              applyCounts(res?.counts);
+              const settingsForm = qs("#feed-settings-form");
+              if (settingsForm?.dataset.feedId === feedId) {
+                const folderSelect = qs('select[name="folder_id"]', settingsForm);
+                if (folderSelect) folderSelect.value = "";
+              }
+              toast(`Removed "${feedTitle}" from folder`);
+            } catch (err) {
+              toast(err.message, { type: "error" });
+            }
+          },
+        });
+      }
+
+      if (siteUrl) {
+        appendItem({
+          label: "Open website",
+          onSelect: () => {
+            window.open(siteUrl, "_blank", "noopener,noreferrer");
+          },
+        });
+      }
+
+      appendSeparator();
+      appendItem({
+        label: "Unsubscribe…",
+        danger: true,
+        onSelect: () => {
+          openConfirmModal({
+            title: `Unsubscribe from "${feedTitle}"?`,
+            message: "All entries from this feed will be removed from your reader.",
+            confirmLabel: "Unsubscribe",
+            onConfirm: async () => {
+              const res = await api(`/api/feeds/${encodeURIComponent(feedId)}`, {
+                method: "DELETE",
+              });
+              feedEl.remove();
+              syncUncategorizedEmptyState();
+              applyCounts(res?.counts);
+              toast(`Unsubscribed from "${feedTitle}"`);
+              if (window.location.pathname === `/stream/feed/${feedId}`) {
+                flushPendingReads({ keepalive: true });
+                window.location.assign("/");
+              }
+            },
+          });
+        },
+      });
+
+      event.preventDefault();
+      showMenuAt(event.clientX, event.clientY, feedLink);
+    }
+
+    sidebar.addEventListener("contextmenu", (event) => {
+      const feedEl = closestEl(event.target, "li.sidebar-feed[data-feed-id]");
+      if (feedEl && sidebar.contains(feedEl)) {
+        openFeedMenu(feedEl, event);
+        return;
+      }
+
+      const folderSummary = closestEl(event.target, "summary.sidebar-folder-summary");
+      if (folderSummary && sidebar.contains(folderSummary)) {
+        const folderEl = folderSummary.closest("details.sidebar-folder[data-folder-id]");
+        if (folderEl && sidebar.contains(folderEl)) {
+          openFolderMenu(folderEl, event);
+        }
+      }
+    });
+
+    menu.addEventListener("keydown", (event) => {
+      if (menu.hidden) return;
+      const items = enabledItems();
+      if (event.key === "Tab") {
+        closeContextMenu();
+        return;
+      }
+      if (items.length === 0) return;
+      const idx = items.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        items[(idx + 1 + items.length) % items.length].focus();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        items[0].focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        items[items.length - 1].focus();
+      }
+    });
+
+    document.addEventListener("pointerdown", (event) => {
+      if (!menu.hidden && !menu.contains(event.target)) {
+        closeContextMenu();
+      }
+    });
+    document.addEventListener("click", (event) => {
+      if (!menu.hidden && !menu.contains(event.target)) {
+        closeContextMenu();
+      }
+    });
+    sidebar.addEventListener("scroll", () => closeContextMenu(), { passive: true });
+    qs("#main-content")?.addEventListener("scroll", () => closeContextMenu(), { passive: true });
+    window.addEventListener("resize", () => closeContextMenu());
+    window.addEventListener("blur", () => closeContextMenu());
+  }
+
   applySidebarInitialState();
   initButtons();
+  initReusableModals();
   initSettingsForm();
   initSubscribeFlow();
   initFolderAndFeedControls();
   initSidebarDragDrop();
+  initSidebarContextMenu();
   initUnreadCountClickToMarkRead();
   initDelegatedInteractions();
   initScrollTracking();

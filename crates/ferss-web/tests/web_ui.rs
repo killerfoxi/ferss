@@ -235,6 +235,7 @@ async fn static_assets_and_empty_overview_render() {
     assert!(js.contains("spaceScroll"));
     assert!(js.contains("suppressNextShortcutChar"));
     assert!(js.contains("initSidebarDragDrop"));
+    assert!(js.contains("initSidebarContextMenu"));
     assert!(js.contains("markScopeRead"));
     assert!(js.contains("scopesMarkingRead"));
     assert!(js.contains("initUnreadCountClickToMarkRead"));
@@ -273,6 +274,9 @@ async fn static_assets_and_empty_overview_render() {
     assert!(html.contains("id=\"settings-modal\""));
     assert!(html.contains("id=\"btn-settings\""));
     assert!(html.contains("id=\"help-modal\""));
+    assert!(html.contains("id=\"sidebar-context-menu\""));
+    assert!(html.contains("id=\"rename-modal\""));
+    assert!(html.contains("id=\"confirm-modal\""));
     assert!(html.contains("id=\"chord-indicator\""));
     assert!(html.contains("id=\"toast-container\""));
 }
@@ -657,7 +661,7 @@ async fn assert_crud_and_errors(
     assert!(patched_feed["counts"]["total_unread"].is_u64());
     assert!(patched_feed["counts"]["uncategorized"].is_array());
 
-    let (status, _, _) = send(
+    let (status, _, del_folder_body) = send(
         app.clone(),
         Method::DELETE,
         &format!("/api/folders/{folder_id}"),
@@ -665,8 +669,17 @@ async fn assert_crud_and_errors(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let del_folder = parse_json(&del_folder_body);
+    assert_eq!(del_folder["deleted"], true);
+    assert_eq!(del_folder["id"], folder_id);
+    assert!(del_folder["counts"]["uncategorized"].is_array());
+    assert!(
+        del_folder["counts"]["folders"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
 
-    let (status, _, _) = send(
+    let (status, _, del_feed_body) = send(
         app.clone(),
         Method::DELETE,
         &format!("/api/feeds/{failing_feed_id}"),
@@ -674,6 +687,10 @@ async fn assert_crud_and_errors(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let del_feed = parse_json(&del_feed_body);
+    assert_eq!(del_feed["deleted"], true);
+    assert_eq!(del_feed["id"], failing_feed_id);
+    assert!(del_feed["counts"]["total_unread"].is_u64());
 
     let (status, ct, err_html) = send(
         app.clone(),
@@ -1233,6 +1250,7 @@ async fn sidebar_drag_drop_markup_and_patch_feed_returns_updated_counts() {
     assert!(html.contains(&format!("data-folder-feed-list=\"{alpha_id}\"")));
     assert!(html.contains("data-folder-feed-list=\"\""));
     assert!(html.contains("data-feed-title=\"Mock Engineering Blog\""));
+    assert!(html.contains(&format!("data-site-url=\"{}/\"", server.base_url)));
     assert!(html.contains(&format!("data-folder-id=\"{alpha_id}\"")));
     assert!(html.contains("sidebar-uncategorized is-empty"));
 
@@ -1361,4 +1379,96 @@ async fn sidebar_folder_reorder_markup_api_persistence_and_errors() {
         .find("data-drop-folder-name=\"Alpha\"")
         .unwrap_or(0);
     assert!(beta_pos_after < alpha_pos_after);
+}
+
+#[tokio::test]
+async fn delete_folder_and_feed_return_live_sidebar_counts() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    let (status, _, folder_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Temp Folder" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let folder_id = parse_json(&folder_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, feed_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "folder_id": folder_id,
+            "fetch_full_text": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let feed_id = parse_json(&feed_body)["feed"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    // Deleting the folder moves its feed into counts.uncategorized with unread count preserved.
+    let (status, _, del_folder_body) = send(
+        app.clone(),
+        Method::DELETE,
+        &format!("/api/folders/{folder_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let del_folder = parse_json(&del_folder_body);
+    assert_eq!(del_folder["deleted"], true);
+    assert_eq!(del_folder["id"], folder_id);
+    assert_eq!(del_folder["counts"]["total_unread"], 3);
+    assert!(
+        del_folder["counts"]["folders"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    let uncat = del_folder["counts"]["uncategorized"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert_eq!(uncat.len(), 1);
+    assert_eq!(uncat[0]["feed"]["id"], feed_id);
+    assert_eq!(uncat[0]["unread_count"], 3);
+
+    // Deleting the feed updates total_unread to 0 and removes it from counts.uncategorized.
+    let (status, _, del_feed_body) = send(
+        app.clone(),
+        Method::DELETE,
+        &format!("/api/feeds/{feed_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let del_feed = parse_json(&del_feed_body);
+    assert_eq!(del_feed["deleted"], true);
+    assert_eq!(del_feed["id"], feed_id);
+    assert_eq!(del_feed["counts"]["total_unread"], 0);
+    assert!(
+        del_feed["counts"]["uncategorized"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
 }
