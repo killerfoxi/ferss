@@ -5,9 +5,9 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use ferss_core::db::{
     ClearNewMarkersError, CreateFolderError, DeleteFolderError, ListFeedsError, ListFoldersError,
-    MarkAllReadError, QueryStreamError, RenameFolderError, SearchEntriesError, SessionError,
-    SetEntriesReadError, SidebarSummaryError, SubscribeFeedError, UnsubscribeFeedError,
-    UpdateFeedError,
+    MarkAllReadError, PreferencesError, QueryStreamError, RenameFolderError, SearchEntriesError,
+    SessionError, SetEntriesReadError, SidebarSummaryError, SubscribeFeedError,
+    UnsubscribeFeedError, UpdateFeedError,
 };
 use ferss_core::{
     DiscoverFeedsError, FetchFullTextError, ParseFeedTitleError, ParseFolderNameError,
@@ -361,6 +361,12 @@ impl From<SetEntriesReadError> for WebError {
 
 impl From<MarkAllReadError> for WebError {
     fn from(err: MarkAllReadError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<PreferencesError> for WebError {
+    fn from(err: PreferencesError) -> Self {
         Self::internal(err.to_string())
     }
 }

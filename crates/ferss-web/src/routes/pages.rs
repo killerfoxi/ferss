@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::Html;
 use ferss_core::{
     EmptySearchQueryError, FeedId, FolderId, ReadFilter, SearchQuery, SidebarSummary, StreamScope,
-    UnixMillis,
+    UiPreferences, UnixMillis,
 };
 use serde::Deserialize;
 
@@ -18,7 +18,7 @@ use crate::templates::layout::{self, ActiveNav, PageContext, StreamControls};
 use crate::templates::{overview, scope_spec, search as search_tpl, stream};
 
 use super::{
-    NormalizedStreamOptions, StreamParams, load_stream_page, parse_read_filter, parse_scope_spec,
+    NormalizedStreamOptions, StreamParams, load_stream_page, parse_or_default, parse_scope_spec,
 };
 
 const SEARCH_LIMIT: u32 = 50;
@@ -31,11 +31,12 @@ pub async fn overview(
     State(state): State<Arc<WebState>>,
     Extension(auth): Extension<RequestAuth>,
 ) -> Result<Html<String>, PageError> {
-    let (now, summary) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&state).await?;
     let ctx = PageContext {
         title: "Home",
         active_nav: ActiveNav::Overview,
         summary: &summary,
+        preferences,
         search_query: "",
         stream_controls: None,
         csrf_token: auth.csrf_token(),
@@ -53,8 +54,8 @@ pub async fn stream_all(
     Extension(auth): Extension<RequestAuth>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
-    let options = NormalizedStreamOptions::from(params);
-    let (now, summary) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&state).await?;
+    let options = NormalizedStreamOptions::from_params(&params, preferences);
     let scope = StreamScope::All;
     let page = load_stream_page(&state, scope, options).await?;
 
@@ -62,6 +63,7 @@ pub async fn stream_all(
         title: "All Items",
         active_nav: ActiveNav::AllItems,
         summary: &summary,
+        preferences,
         search_query: "",
         stream_controls: Some(StreamControls {
             scope,
@@ -98,8 +100,8 @@ pub async fn stream_folder(
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
     let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
-    let options = NormalizedStreamOptions::from(params);
-    let (now, summary) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&state).await?;
+    let options = NormalizedStreamOptions::from_params(&params, preferences);
     let folder_overview = summary
         .folders
         .iter()
@@ -113,6 +115,7 @@ pub async fn stream_folder(
         title: folder_overview.folder.name.as_str(),
         active_nav: ActiveNav::Folder(folder_id),
         summary: &summary,
+        preferences,
         search_query: "",
         stream_controls: Some(StreamControls {
             scope,
@@ -150,8 +153,8 @@ pub async fn stream_feed(
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
     let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
-    let options = NormalizedStreamOptions::from(params);
-    let (now, summary) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&state).await?;
+    let options = NormalizedStreamOptions::from_params(&params, preferences);
     let feed_overview = summary
         .folders
         .iter()
@@ -167,6 +170,7 @@ pub async fn stream_feed(
         title: feed_overview.feed.display_title(),
         active_nav: ActiveNav::Feed(feed_id),
         summary: &summary,
+        preferences,
         search_query: "",
         stream_controls: Some(StreamControls {
             scope,
@@ -214,14 +218,14 @@ pub async fn search(
     Extension(auth): Extension<RequestAuth>,
     Query(params): Query<SearchParams>,
 ) -> Result<Html<String>, PageError> {
-    let (now, summary) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&state).await?;
 
     let raw_query = params.q.unwrap_or_default();
     let scope = params
         .scope
         .as_deref()
         .map_or(Ok(StreamScope::All), parse_scope_spec)?;
-    let filter = parse_read_filter(params.filter.as_deref(), ReadFilter::All);
+    let filter = parse_or_default(params.filter.as_deref(), ReadFilter::All);
     let hits = match SearchQuery::parse(&raw_query) {
         Ok(parsed) => {
             state
@@ -237,6 +241,7 @@ pub async fn search(
         title: "Search",
         active_nav: ActiveNav::Search,
         summary: &summary,
+        preferences,
         search_query: raw_query.trim(),
         stream_controls: None,
         csrf_token: auth.csrf_token(),
@@ -252,12 +257,15 @@ pub async fn search(
     Ok(Html(layout::page_shell(&ctx, &content).into_string()))
 }
 
-async fn page_prelude(state: &WebState) -> Result<(UnixMillis, SidebarSummary), WebError> {
+async fn page_prelude(
+    state: &WebState,
+) -> Result<(UnixMillis, SidebarSummary, UiPreferences), WebError> {
     let now = UnixMillis::now();
     state
         .store()
         .touch_session(now, state.config().session_gap)
         .await?;
     let summary = state.store().sidebar_summary().await?;
-    Ok((now, summary))
+    let preferences = state.store().ui_preferences().await?;
+    Ok((now, summary, preferences))
 }

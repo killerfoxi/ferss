@@ -7,12 +7,34 @@ use thiserror::Error;
 use turso::transaction::TransactionBehavior;
 
 use crate::domain::{
-    FeedOverview, FolderId, FolderOverview, SessionWatermark, SidebarSummary, UnixMillis,
+    FeedOverview, FolderId, FolderOverview, ParseReadFilterError, ParseSortOrderError,
+    ParseStreamViewModeError, ReadFilter, SessionWatermark, SidebarSummary, SortOrder,
+    StreamViewMode, UiPreferences, UnixMillis,
 };
 
-use super::{RowDecodeError, Store, read_meta_millis, rows, write_meta};
+use super::{RowDecodeError, Store, read_meta, read_meta_millis, rows, write_meta};
 
 const ACTIVITY_THROTTLE_MS: u64 = 60_000;
+const PREF_DEFAULT_VIEW_KEY: &str = "pref_default_view";
+const PREF_DEFAULT_FILTER_KEY: &str = "pref_default_filter";
+const PREF_DEFAULT_SORT_KEY: &str = "pref_default_sort";
+
+/// Error returned when reading or persisting UI preferences fails.
+#[derive(Debug, Error)]
+pub enum PreferencesError {
+    /// Database operation failed.
+    #[error("failed to access UI preferences")]
+    Database(#[from] turso::Error),
+    /// Stored default view mode could not be parsed.
+    #[error("stored default view preference is invalid")]
+    InvalidView(#[from] ParseStreamViewModeError),
+    /// Stored default read filter could not be parsed.
+    #[error("stored default filter preference is invalid")]
+    InvalidFilter(#[from] ParseReadFilterError),
+    /// Stored default sort order could not be parsed.
+    #[error("stored default sort preference is invalid")]
+    InvalidSort(#[from] ParseSortOrderError),
+}
 
 /// Error returned when reading or updating session watermark timestamps fails.
 #[derive(Debug, Error)]
@@ -221,5 +243,52 @@ impl Store {
             folders,
             uncategorized,
         })
+    }
+
+    /// Reads persisted UI reading preferences, falling back to [`Default`] for unset keys.
+    ///
+    /// # Errors
+    /// Returns [`PreferencesError`] if querying `meta` fails or a stored value is invalid.
+    pub async fn ui_preferences(&self) -> Result<UiPreferences, PreferencesError> {
+        let conn = self.conn.lock().await;
+        let raw_view = read_meta(&conn, PREF_DEFAULT_VIEW_KEY).await?;
+        let raw_filter = read_meta(&conn, PREF_DEFAULT_FILTER_KEY).await?;
+        let raw_sort = read_meta(&conn, PREF_DEFAULT_SORT_KEY).await?;
+        drop(conn);
+
+        Ok(UiPreferences {
+            default_view: raw_view
+                .map(|raw| raw.parse::<StreamViewMode>())
+                .transpose()?
+                .unwrap_or_default(),
+            default_filter: raw_filter
+                .map(|raw| raw.parse::<ReadFilter>())
+                .transpose()?
+                .unwrap_or_default(),
+            default_sort: raw_sort
+                .map(|raw| raw.parse::<SortOrder>())
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Atomically persists UI reading preferences in a single `Immediate` transaction.
+    ///
+    /// # Errors
+    /// Returns [`PreferencesError`] if writing `meta` or committing the transaction fails.
+    pub async fn save_ui_preferences(
+        &self,
+        prefs: UiPreferences,
+    ) -> Result<UiPreferences, PreferencesError> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        write_meta(&tx, PREF_DEFAULT_VIEW_KEY, prefs.default_view.as_str()).await?;
+        write_meta(&tx, PREF_DEFAULT_FILTER_KEY, prefs.default_filter.as_str()).await?;
+        write_meta(&tx, PREF_DEFAULT_SORT_KEY, prefs.default_sort.as_str()).await?;
+        tx.commit().await?;
+        drop(conn);
+        Ok(prefs)
     }
 }

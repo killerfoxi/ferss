@@ -16,33 +16,6 @@ const MS_PER_MIN: u64 = 60_000;
 const MS_PER_HOUR: u64 = 3_600_000;
 const MS_PER_DAY: u64 = 86_400_000;
 
-/// Returns the canonical query-param value for [`StreamViewMode`].
-#[must_use]
-pub const fn view_param(view: StreamViewMode) -> &'static str {
-    match view {
-        StreamViewMode::Expanded => "expanded",
-        StreamViewMode::List => "list",
-    }
-}
-
-/// Returns the canonical query-param value for [`ReadFilter`].
-#[must_use]
-pub const fn filter_param(filter: ReadFilter) -> &'static str {
-    match filter {
-        ReadFilter::UnreadOnly => "unread",
-        ReadFilter::All => "all",
-    }
-}
-
-/// Returns the canonical query-param value for [`SortOrder`].
-#[must_use]
-pub const fn sort_param(sort: SortOrder) -> &'static str {
-    match sort {
-        SortOrder::NewestFirst => "newest",
-        SortOrder::OldestFirst => "oldest",
-    }
-}
-
 /// Returns the base path for a [`StreamScope`].
 #[must_use]
 pub fn scope_path(scope: StreamScope) -> String {
@@ -64,9 +37,9 @@ pub fn stream_url(
     format!(
         "{}?view={}&filter={}&sort={}",
         scope_path(scope),
-        view_param(view),
-        filter_param(filter),
-        sort_param(sort)
+        view.as_str(),
+        filter.as_str(),
+        sort.as_str()
     )
 }
 

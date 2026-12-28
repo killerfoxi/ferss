@@ -2,13 +2,11 @@
 
 use ferss_core::{
     FeedId, FeedOverview, FolderId, ReadFilter, SidebarSummary, SortOrder, StreamScope,
-    StreamViewMode,
+    StreamViewMode, UiPreferences,
 };
 use maud::{DOCTYPE, Html, html};
 
-use super::{
-    feed_is_failing, filter_param, monogram, monogram_hue, sort_param, stream_url, view_param,
-};
+use super::{feed_is_failing, monogram, monogram_hue, stream_url};
 
 const THEME_INIT_SCRIPT: &str = r#"(function(){try{var t=localStorage.getItem("ferss-theme");if(t==="dark"||t==="light"){document.documentElement.dataset.theme=t;}else if(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches){document.documentElement.dataset.theme="dark";}else{document.documentElement.dataset.theme="light";}}catch(_){document.documentElement.dataset.theme="light";}})();"#;
 
@@ -51,6 +49,8 @@ pub struct PageContext<'a> {
     pub active_nav: ActiveNav,
     /// Live sidebar navigation and unread/new counts.
     pub summary: &'a SidebarSummary,
+    /// Persisted UI reading defaults for the settings modal.
+    pub preferences: UiPreferences,
     /// Current query value pre-filled in the top-bar search box.
     pub search_query: &'a str,
     /// Stream-specific toolbar controls, if on a stream view.
@@ -101,6 +101,7 @@ pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
                     }
                 }
                 (subscribe_modal(ctx.summary))
+                (settings_modal(ctx.preferences))
                 (help_modal())
                 div #chord-indicator.chord-indicator hidden aria-live="polite" {}
                 div #toast-container.toast-container aria-live="polite" aria-atomic="false" {}
@@ -181,6 +182,13 @@ fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
                 {
                     "↻ Refresh"
                 }
+                button #btn-settings.icon-btn
+                    type="button"
+                    title="Settings"
+                    aria-label="Settings"
+                {
+                    "⚙"
+                }
                 button #btn-theme-toggle.icon-btn
                     type="button"
                     title="Toggle light/dark theme"
@@ -246,7 +254,7 @@ fn stream_toolbar(controls: StreamControls) -> Html {
     );
 
     html! {
-        div.toolbar-controls data-current-view=(view_param(controls.view)) data-current-filter=(filter_param(controls.filter)) data-current-sort=(sort_param(controls.sort)) {
+        div.toolbar-controls data-current-view=(controls.view.as_str()) data-current-filter=(controls.filter.as_str()) data-current-sort=(controls.sort.as_str()) {
             div.segmented role="group" aria-label="View mode" {
                 a.seg-btn.is-active[controls.view == StreamViewMode::Expanded]
                     href=(expanded_url)
@@ -489,6 +497,69 @@ fn subscribe_modal(summary: &SidebarSummary) -> Html {
                         div.modal-footer {
                             button #btn-subscribe-back.btn type="button" { "← Back" }
                             button #btn-confirm-subscribe.btn.btn-primary type="submit" { "Subscribe" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn settings_modal(preferences: UiPreferences) -> Html {
+    html! {
+        div #settings-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card {
+                div.modal-header {
+                    h2 #settings-modal-title { "Settings" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close settings" { "×" }
+                }
+                div.modal-body {
+                    p.modal-hint {
+                        "Choose default stream options used when no view, filter, or sort URL override is present."
+                    }
+                    form #settings-form.stack-form {
+                        div.field-row {
+                            label.field-label for="settings-default-view" { "Default view" }
+                            select #settings-default-view.select name="default_view" {
+                                option value="expanded" selected[preferences.default_view == StreamViewMode::Expanded] {
+                                    "Expanded (full entries)"
+                                }
+                                option value="list" selected[preferences.default_view == StreamViewMode::List] {
+                                    "List (collapsed headlines)"
+                                }
+                            }
+                        }
+
+                        div.field-row {
+                            label.field-label for="settings-default-filter" { "Default filter" }
+                            select #settings-default-filter.select name="default_filter" {
+                                option value="unread" selected[preferences.default_filter == ReadFilter::UnreadOnly] {
+                                    "Unread only"
+                                }
+                                option value="all" selected[preferences.default_filter == ReadFilter::All] {
+                                    "All entries"
+                                }
+                            }
+                        }
+
+                        div.field-row {
+                            label.field-label for="settings-default-sort" { "Default sort" }
+                            select #settings-default-sort.select name="default_sort" {
+                                option value="newest" selected[preferences.default_sort == SortOrder::NewestFirst] {
+                                    "Newest first"
+                                }
+                                option value="oldest" selected[preferences.default_sort == SortOrder::OldestFirst] {
+                                    "Oldest first"
+                                }
+                            }
+                        }
+
+                        div #settings-error.form-error hidden role="alert" {}
+
+                        div.modal-footer {
+                            button.btn type="button" data-close-modal { "Cancel" }
+                            button #btn-save-settings.btn.btn-primary type="submit" { "Save settings" }
                         }
                     }
                 }

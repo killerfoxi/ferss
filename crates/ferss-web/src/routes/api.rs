@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use ferss_core::{
     EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
-    RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UnixMillis,
+    RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UiPreferences, UnixMillis,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -567,11 +567,13 @@ pub async fn stream_entries(
         .scope
         .as_deref()
         .map_or(Ok(StreamScope::All), parse_scope_spec)?;
-    let options = NormalizedStreamOptions::from_raw(
+    let defaults = state.store().ui_preferences().await?;
+    let options = NormalizedStreamOptions::from_raw_with_defaults(
         params.view.as_deref(),
         params.filter.as_deref(),
         params.sort.as_deref(),
         params.offset,
+        defaults,
     );
     let page = load_stream_page(&state, scope, options).await?;
     let count = page.entries.len();
@@ -607,6 +609,25 @@ pub async fn clear_new(
         cleared: true,
         counts,
     }))
+}
+
+/// Returns persisted UI reading preferences (`GET /api/settings`).
+///
+/// # Errors
+/// Returns [`ApiError`] if reading preferences from the store fails.
+pub async fn settings(State(state): State<Arc<WebState>>) -> Result<Json<UiPreferences>, ApiError> {
+    Ok(Json(state.store().ui_preferences().await?))
+}
+
+/// Saves persisted UI reading preferences (`POST /api/settings`).
+///
+/// # Errors
+/// Returns [`ApiError`] if persisting preferences fails.
+pub async fn update_settings(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<UiPreferences>,
+) -> Result<Json<UiPreferences>, ApiError> {
+    Ok(Json(state.store().save_ui_preferences(body).await?))
 }
 
 fn parse_optional_feed_title(raw: Option<&str>) -> Result<Option<FeedTitle>, WebError> {

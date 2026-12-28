@@ -5,7 +5,8 @@ use std::time::Duration;
 use ferss_core::{
     ArticleUrl, EntryIdentity, EntryUid, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId,
     FolderName, NewEntry, NewFeed, PollSuccess, ReadFilter, RetentionPolicy, SanitizedHtml,
-    SearchQuery, SortOrder, Store, StreamQuery, StreamScope, SyncEntityType, SyncOp, UnixMillis,
+    SearchQuery, SortOrder, Store, StreamQuery, StreamScope, StreamViewMode, SyncEntityType,
+    SyncOp, UiPreferences, UnixMillis,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -774,5 +775,26 @@ async fn retention_pruning_preserves_unread_blocks_resurrection_and_cleans_fts()
             .iter()
             .all(|h| h.entry.id != ids[1] && h.entry.id != ids[2])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ui_preferences_default_save_and_persist_across_reopen() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let desired = UiPreferences {
+        default_view: StreamViewMode::List,
+        default_filter: ReadFilter::All,
+        default_sort: SortOrder::OldestFirst,
+    };
+
+    {
+        let store = Store::open_local(dir.path()).await?;
+        assert_eq!(store.ui_preferences().await?, UiPreferences::default());
+        assert_eq!(store.save_ui_preferences(desired).await?, desired);
+        assert_eq!(store.ui_preferences().await?, desired);
+    }
+
+    let reopened = Store::open_local(dir.path()).await?;
+    assert_eq!(reopened.ui_preferences().await?, desired);
     Ok(())
 }

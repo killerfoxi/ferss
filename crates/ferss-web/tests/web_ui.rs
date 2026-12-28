@@ -264,6 +264,8 @@ async fn static_assets_and_empty_overview_render() {
     assert!(html.contains("id=\"sidebar\""));
     assert!(html.contains("id=\"search-input\""));
     assert!(html.contains("id=\"subscribe-modal\""));
+    assert!(html.contains("id=\"settings-modal\""));
+    assert!(html.contains("id=\"btn-settings\""));
     assert!(html.contains("id=\"help-modal\""));
     assert!(html.contains("id=\"chord-indicator\""));
     assert!(html.contains("id=\"toast-container\""));
@@ -838,4 +840,198 @@ async fn batched_read_sync_and_mark_all_read_undo_round_trip() {
     assert_eq!(entries.len(), 3);
 
     assert_batch_mark_and_undo_counts(&app, &feed_id, &entries).await;
+}
+
+async fn assert_saved_defaults_and_override(app: &axum::Router, folder_id: &str, feed_id: &str) {
+    // All three stream routes with no query params apply the saved defaults.
+    for path in [
+        "/stream/all".to_owned(),
+        format!("/stream/feed/{feed_id}"),
+        format!("/stream/folder/{folder_id}"),
+    ] {
+        let (status, _, html) = send(app.clone(), Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "failed on {path}");
+        assert!(html.contains("view-list"), "missing view-list on {path}");
+        assert!(
+            html.contains("is-collapsed"),
+            "missing is-collapsed on {path}"
+        );
+        assert!(
+            html.contains("data-view=\"list\"")
+                && html.contains("data-filter=\"all\"")
+                && html.contains("data-sort=\"oldest\""),
+            "missing saved defaults data attrs on {path}"
+        );
+        assert!(
+            html.contains("Newest Dispatch"),
+            "default filter=all should include read entry on {path}"
+        );
+        let older_pos = html.find("Older Dispatch").unwrap_or(usize::MAX);
+        let middle_pos = html.find("Middle Dispatch").unwrap_or(usize::MAX);
+        let newest_pos = html.find("Newest Dispatch").unwrap_or(0);
+        assert!(
+            older_pos < middle_pos && middle_pos < newest_pos,
+            "default sort=oldest failed on {path}"
+        );
+        assert!(html.contains("<option value=\"list\" selected>"));
+        assert!(html.contains("<option value=\"all\" selected>"));
+        assert!(html.contains("<option value=\"oldest\" selected>"));
+        assert!(!html.contains("<option value=\"expanded\" selected>"));
+        assert!(!html.contains("<option value=\"unread\" selected>"));
+        assert!(!html.contains("<option value=\"newest\" selected>"));
+    }
+
+    // Fragment pagination API also respects saved defaults when params are omitted.
+    let (status, _, frag_body) = send(
+        app.clone(),
+        Method::GET,
+        "/api/stream/entries?scope=all",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frag = parse_json(&frag_body);
+    assert_eq!(frag["count"], 3);
+    let frag_html = frag["html"].as_str().unwrap_or("");
+    assert!(frag_html.contains("is-collapsed"));
+    assert!(frag_html.contains("Newest Dispatch"));
+
+    // Explicit query parameters still override saved defaults.
+    let (status, _, override_html) = send(
+        app.clone(),
+        Method::GET,
+        "/stream/all?view=expanded&filter=unread&sort=newest",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(override_html.contains("view-expanded"));
+    assert!(override_html.contains("is-expanded"));
+    assert!(override_html.contains("data-view=\"expanded\""));
+    assert!(override_html.contains("data-filter=\"unread\""));
+    assert!(override_html.contains("data-sort=\"newest\""));
+    assert!(!override_html.contains("Newest Dispatch"));
+    let middle_pos = override_html.find("Middle Dispatch").unwrap_or(usize::MAX);
+    let older_pos = override_html.find("Older Dispatch").unwrap_or(0);
+    assert!(middle_pos < older_pos);
+}
+
+async fn assert_settings_api_validation_and_save(app: &axum::Router) {
+    let (status, _, initial_body) = send(app.clone(), Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        parse_json(&initial_body),
+        json!({
+            "default_view": "expanded",
+            "default_filter": "unread",
+            "default_sort": "newest"
+        })
+    );
+
+    let (status, _, _) = send(
+        app.clone(),
+        Method::POST,
+        "/api/settings",
+        Some(json!({
+            "default_view": "grid",
+            "default_filter": "unread",
+            "default_sort": "newest"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let updated_prefs = json!({
+        "default_view": "list",
+        "default_filter": "all",
+        "default_sort": "oldest"
+    });
+    let (status, _, post_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/settings",
+        Some(updated_prefs.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&post_body), updated_prefs);
+
+    let (status, _, get_body) = send(app.clone(), Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&get_body), updated_prefs);
+}
+
+#[tokio::test]
+async fn settings_api_persists_defaults_and_explicit_query_params_override() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    assert_settings_api_validation_and_save(&app).await;
+
+    // Seed a folder, feed, and mark the newest entry read so filter=all vs unread is observable.
+    let (status, _, folder_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Reading" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let folder_id = parse_json(&folder_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, feed_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "folder_id": folder_id,
+            "fetch_full_text": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let feed_id = parse_json(&feed_body)["feed"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let Ok(entries) = state
+        .store()
+        .query_stream(ferss_core::StreamQuery {
+            scope: ferss_core::StreamScope::All,
+            read_filter: ferss_core::ReadFilter::All,
+            sort: ferss_core::SortOrder::NewestFirst,
+            limit: 10,
+            offset: 0,
+        })
+        .await
+    else {
+        panic!("query_stream should succeed");
+    };
+    let (status, _, _) = send(
+        app.clone(),
+        Method::POST,
+        "/api/entries/read",
+        Some(json!({ "entry_ids": [entries[0].id], "is_read": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_saved_defaults_and_override(&app, &folder_id, &feed_id).await;
 }

@@ -32,7 +32,7 @@ pub use feeds::{
 pub use folders::{CreateFolderError, DeleteFolderError, ListFoldersError, RenameFolderError};
 pub use migrations::{MigrationError, SCHEMA_VERSION};
 pub use rows::RowDecodeError;
-pub use session::{ClearNewMarkersError, SessionError, SidebarSummaryError};
+pub use session::{ClearNewMarkersError, PreferencesError, SessionError, SidebarSummaryError};
 
 const DB_FILENAME: &str = "ferss.db";
 const FTS_DIRNAME: &str = "fts";

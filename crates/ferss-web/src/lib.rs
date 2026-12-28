@@ -137,6 +137,10 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(routes::api::mark_all_read),
         )
         .route("/api/session/clear-new", post(routes::api::clear_new))
+        .route(
+            "/api/settings",
+            get(routes::api::settings).post(routes::api::update_settings),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth::require_auth,

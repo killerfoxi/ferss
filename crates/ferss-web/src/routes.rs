@@ -5,8 +5,11 @@ pub mod assets;
 pub mod auth;
 pub mod pages;
 
+use std::str::FromStr;
+
 use ferss_core::{
     FeedId, FolderId, ReadFilter, SortOrder, StreamEntry, StreamQuery, StreamScope, StreamViewMode,
+    UiPreferences,
 };
 use serde::Deserialize;
 
@@ -16,11 +19,11 @@ use crate::error::WebError;
 /// Parsed query options controlling stream rendering and pagination.
 #[derive(Debug, Default, Deserialize)]
 pub struct StreamParams {
-    /// Display mode: `"expanded"` (default) or `"list"`.
+    /// Display mode: `"expanded"` or `"list"` (falls back to saved default).
     pub view: Option<String>,
-    /// Read filter: `"unread"` (default) or `"all"`.
+    /// Read filter: `"unread"` or `"all"` (falls back to saved default).
     pub filter: Option<String>,
-    /// Sort order: `"newest"` (default) or `"oldest"`.
+    /// Sort order: `"newest"` or `"oldest"` (falls back to saved default).
     pub sort: Option<String>,
     /// Pagination offset (`0` by default).
     pub offset: Option<u32>,
@@ -40,60 +43,41 @@ pub struct NormalizedStreamOptions {
 }
 
 impl NormalizedStreamOptions {
-    /// Normalizes raw optional query-string values using standard stream defaults.
+    /// Normalizes raw optional query-string values, falling back to `defaults`.
     #[must_use]
-    pub fn from_raw(
+    pub fn from_raw_with_defaults(
         view: Option<&str>,
         filter: Option<&str>,
         sort: Option<&str>,
         offset: Option<u32>,
+        defaults: UiPreferences,
     ) -> Self {
         Self {
-            view: parse_view_mode(view),
-            filter: parse_read_filter(filter, ReadFilter::UnreadOnly),
-            sort: parse_sort_order(sort),
+            view: parse_or_default(view, defaults.default_view),
+            filter: parse_or_default(filter, defaults.default_filter),
+            sort: parse_or_default(sort, defaults.default_sort),
             offset: offset.unwrap_or(0),
         }
     }
-}
 
-impl From<StreamParams> for NormalizedStreamOptions {
-    fn from(params: StreamParams) -> Self {
-        Self::from_raw(
+    /// Normalizes parsed [`StreamParams`], falling back to `defaults` for omitted fields.
+    #[must_use]
+    pub fn from_params(params: &StreamParams, defaults: UiPreferences) -> Self {
+        Self::from_raw_with_defaults(
             params.view.as_deref(),
             params.filter.as_deref(),
             params.sort.as_deref(),
             params.offset,
+            defaults,
         )
     }
 }
 
-/// Parses a view-mode query string (`"list"` or default `"expanded"`).
+/// Parses an optional query-string value, falling back to `default` when omitted or invalid.
 #[must_use]
-pub fn parse_view_mode(raw: Option<&str>) -> StreamViewMode {
-    match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("list") => StreamViewMode::List,
-        _ => StreamViewMode::Expanded,
-    }
-}
-
-/// Parses a read-filter query string with an explicit default.
-#[must_use]
-pub fn parse_read_filter(raw: Option<&str>, default: ReadFilter) -> ReadFilter {
-    match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("unread") => ReadFilter::UnreadOnly,
-        Some(s) if s.eq_ignore_ascii_case("all") => ReadFilter::All,
-        _ => default,
-    }
-}
-
-/// Parses a sort-order query string (`"oldest"` or default `"newest"`).
-#[must_use]
-pub fn parse_sort_order(raw: Option<&str>) -> SortOrder {
-    match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("oldest") => SortOrder::OldestFirst,
-        _ => SortOrder::NewestFirst,
-    }
+pub fn parse_or_default<T: FromStr>(raw: Option<&str>, default: T) -> T {
+    // Omitted or unrecognized query parameters gracefully fall back to the active default.
+    raw.and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
 /// Single paginated slice of stream entries with lookahead metadata.

@@ -4,8 +4,7 @@ use ferss_core::{ReadFilter, SearchHit, SidebarSummary, UnixMillis};
 use maud::{Html, html};
 
 use super::{
-    RawHtml, entry_display_title, entry_header, filter_param, format_relative_time,
-    percent_encode_query,
+    RawHtml, entry_display_title, entry_header, format_relative_time, percent_encode_query,
 };
 
 /// Parameters for rendering the search page.
@@ -54,7 +53,7 @@ pub fn render(page: &SearchPage<'_>) -> Html {
                         }
                     }
                     @if page.filter == ReadFilter::UnreadOnly {
-                        a.btn href=(format!("/search?q={}&scope={}&filter={}", percent_encode_query(trimmed_query), page.scope_spec, filter_param(ReadFilter::All))) {
+                        a.btn href=(format!("/search?q={}&scope={}&filter={}", percent_encode_query(trimmed_query), page.scope_spec, ReadFilter::All.as_str())) {
                             "Search all entries"
                         }
                     }

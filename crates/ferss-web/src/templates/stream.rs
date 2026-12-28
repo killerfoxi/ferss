@@ -7,8 +7,8 @@ use ferss_core::{
 use maud::{Html, html};
 
 use super::{
-    RawHtml, entry_display_title, entry_header, filter_param, format_relative_time, list_snippet,
-    scope_kind, sort_param, stream_url, view_param,
+    RawHtml, entry_display_title, entry_header, format_relative_time, list_snippet, scope_kind,
+    stream_url,
 };
 
 /// Context describing which stream scope header to render.
@@ -84,9 +84,9 @@ pub fn render(page: &StreamPage<'_>) -> Html {
         section #stream-container.stream-page
             data-scope=(scope_kind(scope))
             data-scope-id=(scope_id)
-            data-view=(view_param(page.view))
-            data-filter=(filter_param(page.filter))
-            data-sort=(sort_param(page.sort))
+            data-view=(page.view.as_str())
+            data-filter=(page.filter.as_str())
+            data-sort=(page.sort.as_str())
             data-snapshot-at=(page.snapshot_at.as_millis())
         {
             (render_scope_header(&page.header))

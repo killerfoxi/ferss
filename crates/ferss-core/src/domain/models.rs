@@ -273,33 +273,157 @@ pub enum StreamScope {
 }
 
 /// Filter for entry read state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadFilter {
     /// Show only unread entries.
     #[default]
+    #[serde(rename = "unread")]
     UnreadOnly,
     /// Show both read and unread entries.
     All,
 }
 
+/// Error returned when parsing a [`ReadFilter`] string fails.
+#[derive(Debug, Error)]
+#[error("unknown read filter '{value}'")]
+pub struct ParseReadFilterError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl ReadFilter {
+    /// Returns the canonical serialized value (`"unread"` or `"all"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnreadOnly => "unread",
+            Self::All => "all",
+        }
+    }
+}
+
+impl FromStr for ReadFilter {
+    type Err = ParseReadFilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("unread") {
+            Ok(Self::UnreadOnly)
+        } else if trimmed.eq_ignore_ascii_case("all") {
+            Ok(Self::All)
+        } else {
+            Err(ParseReadFilterError {
+                value: s.to_owned(),
+            })
+        }
+    }
+}
+
 /// Ordering for stream entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SortOrder {
     /// Most recently published entries first.
     #[default]
+    #[serde(rename = "newest")]
     NewestFirst,
     /// Oldest entries first (useful for serialized blogs/comics).
+    #[serde(rename = "oldest")]
     OldestFirst,
 }
 
+/// Error returned when parsing a [`SortOrder`] string fails.
+#[derive(Debug, Error)]
+#[error("unknown sort order '{value}'")]
+pub struct ParseSortOrderError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl SortOrder {
+    /// Returns the canonical serialized value (`"newest"` or `"oldest"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewestFirst => "newest",
+            Self::OldestFirst => "oldest",
+        }
+    }
+}
+
+impl FromStr for SortOrder {
+    type Err = ParseSortOrderError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("newest") {
+            Ok(Self::NewestFirst)
+        } else if trimmed.eq_ignore_ascii_case("oldest") {
+            Ok(Self::OldestFirst)
+        } else {
+            Err(ParseSortOrderError {
+                value: s.to_owned(),
+            })
+        }
+    }
+}
+
 /// Display density mode for a stream view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamViewMode {
     /// Full sanitized entry cards stacked vertically.
     #[default]
     Expanded,
     /// Dense single-line headlines that expand inline.
     List,
+}
+
+/// Error returned when parsing a [`StreamViewMode`] string fails.
+#[derive(Debug, Error)]
+#[error("unknown stream view mode '{value}'")]
+pub struct ParseStreamViewModeError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl StreamViewMode {
+    /// Returns the canonical serialized value (`"expanded"` or `"list"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::List => "list",
+        }
+    }
+}
+
+impl FromStr for StreamViewMode {
+    type Err = ParseStreamViewModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("expanded") {
+            Ok(Self::Expanded)
+        } else if trimmed.eq_ignore_ascii_case("list") {
+            Ok(Self::List)
+        } else {
+            Err(ParseStreamViewModeError {
+                value: s.to_owned(),
+            })
+        }
+    }
+}
+
+/// Persisted user interface reading defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UiPreferences {
+    /// Default stream view density (`Expanded` or `List`).
+    pub default_view: StreamViewMode,
+    /// Default stream read filter (`UnreadOnly` or `All`).
+    pub default_filter: ReadFilter,
+    /// Default stream sort order (`NewestFirst` or `OldestFirst`).
+    pub default_sort: SortOrder,
 }
 
 /// Parameters for querying a paginated entry stream.

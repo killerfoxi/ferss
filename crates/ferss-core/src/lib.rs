@@ -12,7 +12,7 @@ pub mod service;
 pub use content::{
     ExtractArticleError, ExtractedArticle, extract_full_article, extract_plain_text, sanitize_html,
 };
-pub use db::Store;
+pub use db::{PreferencesError, Store};
 pub use discovery::{
     DiscoverFeedsError, DiscoveredFeed, discover_feeds, extract_html_feed_links,
     extract_youtube_channel_id, transform_known_platform_urls,
@@ -21,11 +21,11 @@ pub use domain::{
     ArticleUrl, DeviceId, EmptySearchQueryError, EntryId, EntryIdentity, EntryUid, EventId, Feed,
     FeedId, FeedOverview, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
     FolderOverview, HlcClock, HlcTimestamp, NewEntry, NewFeed, ParseEntryUidError,
-    ParseFeedTitleError, ParseFolderNameError, ParseHlcError, ParseIdError,
-    ParseSyncEntityTypeError, ParseUrlError, PollSuccess, PruneStats, ReadFilter, ReadState,
-    RetentionPolicy, SanitizedHtml, SearchHit, SearchQuery, SessionWatermark, SidebarSummary,
-    SortOrder, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType, SyncEvent,
-    SyncOp, UnixMillis,
+    ParseFeedTitleError, ParseFolderNameError, ParseHlcError, ParseIdError, ParseReadFilterError,
+    ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError, ParseUrlError,
+    PollSuccess, PruneStats, ReadFilter, ReadState, RetentionPolicy, SanitizedHtml, SearchHit,
+    SearchQuery, SessionWatermark, SidebarSummary, SortOrder, StreamEntry, StreamQuery,
+    StreamScope, StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences, UnixMillis,
 };
 pub use fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedFormat, FeedHttpClient, FeedHttpClientConfig,

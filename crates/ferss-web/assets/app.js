@@ -1568,7 +1568,58 @@
     );
   }
 
+  function initSettingsForm() {
+    const form = qs("#settings-form");
+    if (!form) return;
+    const errEl = qs("#settings-error");
+    const saveBtn = qs("#btn-save-settings");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      hideFormError(errEl);
+      const payload = {
+        default_view: qs("#settings-default-view")?.value || "expanded",
+        default_filter: qs("#settings-default-filter")?.value || "unread",
+        default_sort: qs("#settings-default-sort")?.value || "newest",
+      };
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving…";
+      }
+      try {
+        await api("/api/settings", { method: "POST", body: payload });
+        closeModals();
+        toast("Settings saved");
+        const container = getStreamContainer();
+        if (container) {
+          const params = new URLSearchParams(window.location.search);
+          const shouldReload =
+            (!params.has("view") &&
+              payload.default_view !== container.dataset.view) ||
+            (!params.has("filter") &&
+              payload.default_filter !== container.dataset.filter) ||
+            (!params.has("sort") &&
+              payload.default_sort !== container.dataset.sort);
+          if (shouldReload) {
+            flushPendingReads({ keepalive: true });
+            window.location.reload();
+          }
+        }
+      } catch (err) {
+        showFormError(errEl, err.message);
+      } finally {
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save settings";
+        }
+      }
+    });
+  }
+
   function initButtons() {
+    qs("#btn-settings")?.addEventListener("click", () =>
+      openModal("settings-modal", { focusSelector: "#settings-default-view" })
+    );
     qs("#btn-theme-toggle")?.addEventListener("click", toggleTheme);
     qs("#btn-toggle-sidebar")?.addEventListener("click", toggleSidebar);
     qs("#sidebar-backdrop")?.addEventListener("click", closeMobileSidebar);
@@ -1608,6 +1659,7 @@
 
   applySidebarInitialState();
   initButtons();
+  initSettingsForm();
   initSubscribeFlow();
   initFolderAndFeedControls();
   initDelegatedInteractions();
