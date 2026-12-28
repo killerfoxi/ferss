@@ -25,6 +25,7 @@
 - OPML import & export
 - Multi-user accounts / social sharing
 - Offline image/media caching on disk
+- Optional entry triage & relevance filtering (deterministic rules + pluggable Jev-compatible local/hosted or Gemini Decision 2 backends; see Section 8)
 
 ---
 
@@ -339,11 +340,19 @@ new_since_gap_minutes = 30
 
 ---
 
-## 8. v2 Readiness: Sync & Android
+## 8. Follow-Up & v2 Roadmap: Sync, Android & Entry Triage
 
 `ferss` is intentionally structured so v2 adds sync and Android without refactoring the core:
 - **Sync:** `ferss-core` already emits `sync_events` keyed by deterministic `feed_url` / `folder_id` / `entry_uid` + HLC timestamps. v2 adds `ferss sync-server` (over Tailscale or VPS) and a background push/pull client in `ferss-core` applying remote events idempotently via LWW.
 - **Android:** Because `ferss-core` + `ferss-web` have zero native desktop GUI dependencies and pure-Rust storage (`turso`), Android packaging can embed the Rust engine directly (via Tauri Android or a minimal Kotlin WebView shell hosting the local `axum` server on loopback) while reusing the exact same UI, database, and sync logic.
+
+### Entry Triage & Relevance Filtering (v1.1 / v2)
+- **Opt-in, zero-cost when disabled:** A pluggable `EntryClassifier` trait in `ferss-core`, off by default so the single-binary local-first core stays lean and offline-capable.
+- **Tier 0 — Deterministic rules (built-in, offline):** Per-feed and global rules matching keywords, regexes, authors, or Tantivy queries to auto-mark read (`muted`) or badge (`highlighted`) at 0 ms with zero external dependencies.
+- **Tier 1 — Pluggable Decision-Model HTTP backend (`config.toml`):** Single thin `reqwest` adapter supporting:
+  - Any **Jev-compatible `/v1/systemone` endpoint**, working identically against local self-hosted servers (**Kev**, **Decis**, **Curva** backed by open-weight models like **Cloudflare Clef-flash / Clef**, **NVIDIA Nemotron 3.5 Decision**, **Mammoth-1**, **Perplexity Decider**, or CPU-friendly encoders like **Laya** / **GLiNER 2.5-Decide**) or hosted Jev.
+  - **Gemini Decisions API (`Gemini Decision 2`)** configured via API key env var (input-only billing, shared-input batch evaluation of multiple filter criteria per entry).
+- **Non-destructive UX & sync:** Store `filter_state` (`normal` | `muted` | `highlighted`), `relevance_score`, and `filter_reason` on `entries`; auto-mark muted entries read without deleting them, expose a "Filtered" stream view/filter to audit false positives, and run classification once at ingest time (propagating outcomes via `sync_events` so mobile/Android clients don't run local models on-device).
 
 ---
 
