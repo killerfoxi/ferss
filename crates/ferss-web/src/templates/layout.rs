@@ -319,7 +319,10 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
                         a.sidebar-link.is-active[active == ActiveNav::AllItems] href="/stream/all" {
                             span.sidebar-icon aria-hidden="true" { "▤" }
                             span.sidebar-label { "All Items" }
-                            span #sidebar-total-unread.sidebar-count.is-zero[summary.total_unread == 0] {
+                            span #sidebar-total-unread.sidebar-count.is-zero[summary.total_unread == 0]
+                                data-mark-read-scope="all"
+                                title="Click to mark all items as read"
+                            {
                                 (summary.total_unread)
                             }
                         }
@@ -402,6 +405,8 @@ fn sidebar_folder(folder_ov: &FolderOverview, active: ActiveNav) -> Html {
                     span.sidebar-label { (folder_ov.folder.name.as_str()) }
                     span.sidebar-count.is-zero[folder_ov.unread_count == 0]
                         data-folder-unread-id=(folder_id)
+                        data-mark-read-scope=(format!("folder:{folder_id}"))
+                        title="Click to mark folder as read"
                     {
                         (folder_ov.unread_count)
                     }
@@ -448,6 +453,8 @@ fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
                 }
                 span.sidebar-count.is-zero[feed_ov.unread_count == 0]
                     data-feed-unread-id=(feed.id)
+                    data-mark-read-scope=(format!("feed:{}", feed.id))
+                    title="Click to mark feed as read"
                 {
                     (feed_ov.unread_count)
                 }

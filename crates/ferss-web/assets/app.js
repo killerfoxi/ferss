@@ -27,6 +27,7 @@
   /* Ephemeral per-entry state for Full Text toggle & in-flight deduplication */
   const entryBodyCache = new WeakMap();
   const fullTextInFlight = new WeakSet();
+  const scopesMarkingRead = new Set();
 
   /* Batched scroll-to-mark-read state */
   const pendingReadIds = new Set();
@@ -177,13 +178,42 @@
     }
   }
 
+  function updateOverviewFeedNew(feedId, newCount) {
+    const cell = qs(`[data-overview-feed-new="${CSS.escape(feedId)}"]`);
+    if (!cell) return;
+    const safe = Math.max(0, Number(newCount) || 0);
+    cell.textContent = "";
+    if (safe > 0) {
+      const pill = document.createElement("span");
+      pill.className = "new-pill";
+      const dot = document.createElement("span");
+      dot.className = "new-dot";
+      dot.setAttribute("aria-hidden", "true");
+      pill.append(dot, document.createTextNode(String(safe)));
+      cell.appendChild(pill);
+    } else {
+      const muted = document.createElement("span");
+      muted.className = "muted";
+      muted.textContent = "0";
+      cell.appendChild(muted);
+    }
+  }
+
   function updateFeedBadge(feedOv, activeScope, activeScopeId) {
     const id = feedOv.feed.id;
-    setBadgeCount(qs(`[data-feed-unread-id="${CSS.escape(id)}"]`), feedOv.unread_count);
-    const li = qs(`.sidebar-feed[data-feed-id="${CSS.escape(id)}"]`);
-    if (li) li.dataset.unreadCount = String(feedOv.unread_count);
+    const escapedId = CSS.escape(id);
+    const unread = Math.max(0, Number(feedOv.unread_count) || 0);
+    setBadgeCount(qs(`[data-feed-unread-id="${escapedId}"]`), unread);
+    const overviewUnreadBtn = qs(`[data-overview-feed-unread="${escapedId}"]`);
+    if (overviewUnreadBtn) {
+      setBadgeCount(overviewUnreadBtn, unread);
+      overviewUnreadBtn.disabled = unread === 0;
+    }
+    updateOverviewFeedNew(id, feedOv.new_count);
+    const li = qs(`.sidebar-feed[data-feed-id="${escapedId}"]`);
+    if (li) li.dataset.unreadCount = String(unread);
     if (activeScope === "feed" && activeScopeId === id) {
-      setStreamHeaderCount(feedOv.unread_count);
+      setStreamHeaderCount(unread);
     }
   }
 
@@ -890,14 +920,12 @@
     return "all";
   }
 
-  async function markAllRead() {
-    const container = qs("#stream-container");
-    if (!container) return;
-    await flushPendingReads();
-
-    const scope = currentScopeSpec();
-    const fetchedAtLte = Number(container.dataset.snapshotAt || Date.now());
+  async function markScopeRead(scope, fetchedAtLte) {
+    if (!scope || scopesMarkingRead.has(scope)) return;
+    scopesMarkingRead.add(scope);
     try {
+      await flushPendingReads();
+
       const res = await api("/api/stream/mark-all-read", {
         method: "POST",
         body: { scope, fetched_at_lte: fetchedAtLte },
@@ -940,7 +968,40 @@
       }
     } catch (err) {
       toast(err.message, { type: "error" });
+    } finally {
+      scopesMarkingRead.delete(scope);
     }
+  }
+
+  async function markAllRead() {
+    const container = qs("#stream-container");
+    if (!container) return;
+    const scope = currentScopeSpec();
+    const fetchedAtLte = Number(container.dataset.snapshotAt || Date.now());
+    await markScopeRead(scope, fetchedAtLte);
+  }
+
+  function initUnreadCountClickToMarkRead() {
+    document.addEventListener("click", (event) => {
+      const el = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const badge = el?.closest("[data-mark-read-scope]");
+      if (!badge) return;
+      const scope = badge.dataset.markReadScope || "";
+      if (!scope) return;
+      if (badge.classList.contains("is-zero") || parseBadgeCount(badge) <= 0) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      const container = getStreamContainer();
+      const fetchedAtLte =
+        container && currentScopeSpec() === scope
+          ? Number(container.dataset.snapshotAt) || Date.now()
+          : Date.now();
+      markScopeRead(scope, fetchedAtLte);
+    });
   }
 
   async function loadMoreEntries(btn = qs("#btn-load-more")) {
@@ -1849,6 +1910,7 @@
   initSubscribeFlow();
   initFolderAndFeedControls();
   initSidebarDragDrop();
+  initUnreadCountClickToMarkRead();
   initDelegatedInteractions();
   initScrollTracking();
   initInfiniteScroll();

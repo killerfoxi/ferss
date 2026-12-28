@@ -162,15 +162,17 @@ fn render_feed_row(row: &FlatFeedRow<'_>, now: UnixMillis) -> Html {
                 }
             }
             td.num {
-                @if row.overview.unread_count > 0 {
-                    a.unread-pill href=(format!("/stream/feed/{}?filter=unread", feed.id)) {
-                        (row.overview.unread_count)
-                    }
-                } @else {
-                    span.muted { "0" }
+                button.overview-unread-btn.is-zero[row.overview.unread_count == 0]
+                    type="button"
+                    data-mark-read-scope=(format!("feed:{}", feed.id))
+                    data-overview-feed-unread=(feed.id)
+                    disabled[row.overview.unread_count == 0]
+                    title="Click to mark feed as read"
+                {
+                    (row.overview.unread_count)
                 }
             }
-            td.num {
+            td.num data-overview-feed-new=(feed.id) {
                 @if row.overview.new_count > 0 {
                     span.new-pill {
                         span.new-dot aria-hidden="true" {}

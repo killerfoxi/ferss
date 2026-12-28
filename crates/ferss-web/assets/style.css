@@ -419,6 +419,23 @@ kbd {
   color: var(--text-secondary);
 }
 
+.sidebar-count[data-mark-read-scope]:not(.is-zero) {
+  padding: 0 5px;
+  margin-right: -5px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.sidebar-count[data-mark-read-scope]:not(.is-zero):hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .sidebar-count[data-mark-read-scope]:not(.is-zero):hover {
+  color: #0e1726;
+}
+
 .sidebar-count.is-zero {
   opacity: 0.4;
   font-weight: 400;
@@ -816,16 +833,47 @@ kbd {
   color: var(--accent);
 }
 
-.unread-pill {
+.overview-unread-btn {
   display: inline-block;
   min-width: 24px;
   padding: 1px 7px;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
   font-weight: 700;
   font-size: 12px;
+  line-height: 1.4;
   text-align: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.overview-unread-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .overview-unread-btn:hover:not(:disabled) {
+  color: #0e1726;
+}
+
+.overview-unread-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.overview-unread-btn.is-zero,
+.overview-unread-btn:disabled {
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 400;
+  font-size: 13px;
+  cursor: default;
 }
 
 .new-pill {

@@ -215,6 +215,8 @@ async fn static_assets_and_empty_overview_render() {
     assert!(css.contains(".chord-indicator"));
     assert!(css.contains(".full-text-badge"));
     assert!(css.contains(".is-keep-unread"));
+    assert!(css.contains(".overview-unread-btn"));
+    assert!(css.contains(".sidebar-count[data-mark-read-scope]:not(.is-zero)"));
 
     let (status, ct, js) = send(app.clone(), Method::GET, "/assets/app.js", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -233,6 +235,9 @@ async fn static_assets_and_empty_overview_render() {
     assert!(js.contains("spaceScroll"));
     assert!(js.contains("suppressNextShortcutChar"));
     assert!(js.contains("initSidebarDragDrop"));
+    assert!(js.contains("markScopeRead"));
+    assert!(js.contains("scopesMarkingRead"));
+    assert!(js.contains("initUnreadCountClickToMarkRead"));
 
     let (status, ct, logo) = send(app.clone(), Method::GET, "/assets/logo.svg", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -363,6 +368,36 @@ fn assert_stream_classes(stream_html: &str) {
     assert!(!stream_html.contains("class=\"sidebar-link \""));
 }
 
+fn assert_overview_mark_read_badges(overview_html: &str, folder_id: &str, feed_id: &str) {
+    assert!(overview_html.contains("data-mark-read-scope=\"all\""));
+    assert!(overview_html.contains("title=\"Click to mark all items as read\""));
+    assert!(overview_html.contains(&format!("data-mark-read-scope=\"folder:{folder_id}\"")));
+    assert!(overview_html.contains("title=\"Click to mark folder as read\""));
+    assert!(overview_html.contains(&format!("data-mark-read-scope=\"feed:{feed_id}\"")));
+    assert!(overview_html.contains("title=\"Click to mark feed as read\""));
+    assert!(overview_html.contains(&format!("data-overview-feed-unread=\"{feed_id}\"")));
+    assert!(overview_html.contains(&format!("data-overview-feed-new=\"{feed_id}\"")));
+    assert!(overview_html.contains(&format!(
+        "<button class=\"overview-unread-btn\" type=\"button\" data-mark-read-scope=\"feed:{feed_id}\" data-overview-feed-unread=\"{feed_id}\" title=\"Click to mark feed as read\">3</button>"
+    )));
+    let zero_needle = "<button class=\"overview-unread-btn is-zero\"";
+    let Some(zero_start) = overview_html.find(zero_needle) else {
+        panic!("expected zero-unread overview button");
+    };
+    let zero_end = overview_html[zero_start..]
+        .find('>')
+        .map_or(overview_html.len(), |offset| zero_start + offset);
+    let zero_tag = &overview_html[zero_start..zero_end];
+    assert!(
+        zero_tag.contains("disabled"),
+        "zero button must be disabled: {zero_tag}"
+    );
+    assert!(
+        zero_tag.contains("data-mark-read-scope=\"feed:"),
+        "zero button missing feed scope: {zero_tag}"
+    );
+}
+
 async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_id: &str) {
     let (status, _, overview_html) = send(app.clone(), Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -373,6 +408,7 @@ async fn assert_overview_and_streams(app: &axum::Router, folder_id: &str, feed_i
     assert!(overview_html.contains("class=\"overview-row is-failing\""));
     assert!(overview_html.contains("class=\"overview-row\""));
     assert!(overview_html.contains("class=\"sidebar-link is-active\""));
+    assert_overview_mark_read_badges(&overview_html, folder_id, feed_id);
     assert!(!overview_html.contains("class=\" "));
     assert!(!overview_html.contains("class=\"overview-row \""));
 
