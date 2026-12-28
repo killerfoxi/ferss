@@ -344,7 +344,10 @@ new_since_gap_minutes = 30
 
 `ferss` is intentionally structured so v2 adds sync and Android without refactoring the core:
 - **Sync:** `ferss-core` already emits `sync_events` keyed by deterministic `feed_url` / `folder_id` / `entry_uid` + HLC timestamps. v2 adds `ferss sync-server` (over Tailscale or VPS) and a background push/pull client in `ferss-core` applying remote events idempotently via LWW.
-- **Android:** Because `ferss-core` + `ferss-web` have zero native desktop GUI dependencies and pure-Rust storage (`turso`), Android packaging can embed the Rust engine directly (via Tauri Android or a minimal Kotlin WebView shell hosting the local `axum` server on loopback) while reusing the exact same UI, database, and sync logic.
+- **Android:** Because `ferss-core` + `ferss-web` have zero native desktop GUI dependencies and pure-Rust storage (`turso`), Android packaging has three candidate UI paths while reusing the same database and sync logic:
+  - **Tauri Android / WebView shell** hosting the local `axum` server on loopback (fastest path, reuses 100% of `ferss-web`).
+  - **`frust` (`frust-rs/frust`)** pure-Rust declarative GPU UI calling `ferss-core` directly in-process with zero FFI bridge (recommended to validate via a quick spike for `aarch64-linux-android` cross-compilation of `turso`/`tantivy`/`rustls` and sanitized-HTML article rendering with text selection).
+  - **Thin Kotlin / Jetpack Compose UI** calling `ferss-core` via UniFFI (native Android `WorkManager` / Share intent plus Android `WebView` for article bodies).
 
 ### Entry Triage & Relevance Filtering (v1.1 / v2)
 - **Opt-in, zero-cost when disabled:** A pluggable `EntryClassifier` trait in `ferss-core`, off by default so the single-binary local-first core stays lean and offline-capable.
