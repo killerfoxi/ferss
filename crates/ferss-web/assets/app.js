@@ -18,6 +18,7 @@
   const CHORD_TIMEOUT_MS = 1000;
   const SUPPRESS_SCROLL_MS = 250;
   const LOAD_MORE_LOOKAHEAD = 5;
+  const FOLDER_AUTO_OPEN_MS = 350;
 
   const qs = (sel, root = document) => root.querySelector(sel);
   const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -1657,11 +1658,197 @@
     spaceScroll,
   };
 
+  function syncUncategorizedEmptyState() {
+    const section = qs(".sidebar-uncategorized");
+    const list = section?.querySelector('[data-folder-feed-list=""]');
+    if (!section || !list) return;
+    section.classList.toggle("is-empty", !list.querySelector("li.sidebar-feed"));
+  }
+
+  function insertFeedSorted(list, feedEl) {
+    const title = (feedEl.dataset.feedTitle || "").toLowerCase();
+    const before = qsa(":scope > li.sidebar-feed", list).find(
+      (el) =>
+        el !== feedEl &&
+        (el.dataset.feedTitle || "").toLowerCase().localeCompare(title) > 0
+    );
+    if (before) list.insertBefore(feedEl, before);
+    else list.appendChild(feedEl);
+  }
+
+  function initSidebarDragDrop() {
+    const sidebar = qs("#sidebar");
+    if (!sidebar) return;
+
+    const movesInFlight = new Set();
+    let dragState = null;
+    let activeDropZone = null;
+    let pendingOpenZone = null;
+    let autoOpenTimer = 0;
+
+    const closestEl = (target, sel) => {
+      const el = target instanceof Element ? target : target?.parentElement;
+      return el ? el.closest(sel) : null;
+    };
+
+    function clearAutoOpenTimer() {
+      if (autoOpenTimer) {
+        window.clearTimeout(autoOpenTimer);
+        autoOpenTimer = 0;
+      }
+      pendingOpenZone = null;
+    }
+
+    function clearDropHighlight() {
+      clearAutoOpenTimer();
+      activeDropZone = null;
+      for (const el of qsa(".is-drop-target", sidebar)) {
+        el.classList.remove("is-drop-target");
+      }
+    }
+
+    function resetDrag() {
+      if (dragState?.feedEl) {
+        dragState.feedEl.classList.remove("is-dragging");
+      }
+      dragState = null;
+      sidebar.classList.remove("is-dragging-feed");
+      clearDropHighlight();
+    }
+
+    sidebar.addEventListener("dragstart", (event) => {
+      const feedEl = closestEl(event.target, "li.sidebar-feed[data-feed-id]");
+      if (!feedEl || !sidebar.contains(feedEl)) return;
+      const feedId = feedEl.dataset.feedId || "";
+      if (!feedId || movesInFlight.has(feedId)) {
+        event.preventDefault();
+        return;
+      }
+
+      resetDrag();
+      dragState = {
+        feedEl,
+        feedId,
+        feedTitle: feedEl.dataset.feedTitle || "",
+        sourceFolderId: feedEl.dataset.folderId || "",
+      };
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-ferss-feed", feedId);
+        event.dataTransfer.setData("text/plain", feedId);
+      }
+      feedEl.classList.add("is-dragging");
+      sidebar.classList.add("is-dragging-feed");
+    });
+
+    const handleDragOver = (event) => {
+      if (!dragState) return;
+      const zone = closestEl(event.target, "[data-drop-folder-id]");
+      if (!zone || !sidebar.contains(zone)) return;
+
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+
+      if (activeDropZone !== zone) {
+        if (activeDropZone) activeDropZone.classList.remove("is-drop-target");
+        activeDropZone = zone;
+        zone.classList.add("is-drop-target");
+        clearAutoOpenTimer();
+
+        if (zone.matches("details.sidebar-folder:not([open])")) {
+          pendingOpenZone = zone;
+          autoOpenTimer = window.setTimeout(() => {
+            if (pendingOpenZone === zone && dragState) {
+              zone.open = true;
+            }
+            autoOpenTimer = 0;
+            pendingOpenZone = null;
+          }, FOLDER_AUTO_OPEN_MS);
+        }
+      }
+    };
+
+    sidebar.addEventListener("dragenter", handleDragOver);
+    sidebar.addEventListener("dragover", handleDragOver);
+
+    sidebar.addEventListener("dragleave", (event) => {
+      if (!dragState) return;
+      const zone = closestEl(event.target, "[data-drop-folder-id]");
+      if (!zone || !sidebar.contains(zone)) return;
+      if (event.relatedTarget && zone.contains(event.relatedTarget)) return;
+      zone.classList.remove("is-drop-target");
+      if (activeDropZone === zone) activeDropZone = null;
+      if (pendingOpenZone === zone) clearAutoOpenTimer();
+    });
+
+    sidebar.addEventListener("dragend", () => {
+      resetDrag();
+    });
+
+    sidebar.addEventListener("drop", async (event) => {
+      if (!dragState) return;
+      const zone = closestEl(event.target, "[data-drop-folder-id]");
+      if (!zone || !sidebar.contains(zone)) {
+        resetDrag();
+        return;
+      }
+
+      event.preventDefault();
+      const { feedEl, feedId, feedTitle, sourceFolderId } = dragState;
+      const targetFolderId = zone.dataset.dropFolderId || "";
+      const targetFolderName = zone.dataset.dropFolderName || "Uncategorized";
+      resetDrag();
+
+      if (targetFolderId === sourceFolderId || movesInFlight.has(feedId)) return;
+
+      const targetList = zone.querySelector("[data-folder-feed-list]");
+      if (!targetList) return;
+
+      const originalParent = feedEl.parentNode;
+
+      insertFeedSorted(targetList, feedEl);
+      feedEl.dataset.folderId = targetFolderId;
+      if (zone.matches("details.sidebar-folder")) {
+        zone.open = true;
+      }
+      syncUncategorizedEmptyState();
+
+      movesInFlight.add(feedId);
+      feedEl.setAttribute("aria-busy", "true");
+      try {
+        const res = await api(`/api/feeds/${encodeURIComponent(feedId)}`, {
+          method: "PATCH",
+          body: { folder_id: targetFolderId || null },
+        });
+        if (res?.counts) applyCounts(res.counts);
+        const settingsForm = qs("#feed-settings-form");
+        if (settingsForm?.dataset.feedId === feedId) {
+          const folderSelect = qs('select[name="folder_id"]', settingsForm);
+          if (folderSelect) folderSelect.value = targetFolderId;
+        }
+        toast(`Moved "${feedTitle}" to ${targetFolderName}`);
+      } catch (err) {
+        if (originalParent) {
+          insertFeedSorted(originalParent, feedEl);
+        }
+        feedEl.dataset.folderId = sourceFolderId;
+        syncUncategorizedEmptyState();
+        toast(err.message, { type: "error" });
+      } finally {
+        movesInFlight.delete(feedId);
+        feedEl.removeAttribute("aria-busy");
+      }
+    });
+  }
+
   applySidebarInitialState();
   initButtons();
   initSettingsForm();
   initSubscribeFlow();
   initFolderAndFeedControls();
+  initSidebarDragDrop();
   initDelegatedInteractions();
   initScrollTracking();
   initInfiniteScroll();

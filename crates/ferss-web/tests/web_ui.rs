@@ -232,6 +232,7 @@ async fn static_assets_and_empty_overview_render() {
     assert!(js.contains("flushPendingReads"));
     assert!(js.contains("spaceScroll"));
     assert!(js.contains("suppressNextShortcutChar"));
+    assert!(js.contains("initSidebarDragDrop"));
 
     let (status, ct, logo) = send(app.clone(), Method::GET, "/assets/logo.svg", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -617,6 +618,8 @@ async fn assert_crud_and_errors(
     assert_eq!(patched_feed["feed"]["custom_title"], "Custom Mock Title");
     assert!(patched_feed["feed"]["folder_id"].is_null());
     assert_eq!(patched_feed["feed"]["fetch_full_text"], true);
+    assert!(patched_feed["counts"]["total_unread"].is_u64());
+    assert!(patched_feed["counts"]["uncategorized"].is_array());
 
     let (status, _, _) = send(
         app.clone(),
@@ -1034,4 +1037,168 @@ async fn settings_api_persists_defaults_and_explicit_query_params_override() {
     assert_eq!(status, StatusCode::OK);
 
     assert_saved_defaults_and_override(&app, &folder_id, &feed_id).await;
+}
+
+async fn assert_sidebar_drag_drop_counts(
+    app: &axum::Router,
+    alpha_id: &str,
+    beta_id: &str,
+    feed_id: &str,
+) {
+    let folder_unread = |counts: &serde_json::Value, id: &str| {
+        counts["folders"]
+            .as_array()
+            .and_then(|folders| folders.iter().find(|f| f["folder"]["id"] == id))
+            .and_then(|f| f["unread_count"].as_u64())
+    };
+
+    // Move feed from Alpha to Beta and verify returned sidebar counts.
+    let (status, _, moved_b_body) = send(
+        app.clone(),
+        Method::PATCH,
+        &format!("/api/feeds/{feed_id}"),
+        Some(json!({ "folder_id": beta_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let moved_b = parse_json(&moved_b_body);
+    assert_eq!(moved_b["feed"]["folder_id"], beta_id);
+    assert_eq!(moved_b["counts"]["total_unread"], 3);
+    assert!(
+        moved_b["counts"]["uncategorized"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert_eq!(folder_unread(&moved_b["counts"], alpha_id), Some(0));
+    assert_eq!(folder_unread(&moved_b["counts"], beta_id), Some(3));
+
+    // Move feed back to Uncategorized (`null`) and verify returned sidebar counts.
+    let (status, _, moved_uncat_body) = send(
+        app.clone(),
+        Method::PATCH,
+        &format!("/api/feeds/{feed_id}"),
+        Some(json!({ "folder_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let moved_uncat = parse_json(&moved_uncat_body);
+    assert!(moved_uncat["feed"]["folder_id"].is_null());
+    assert_eq!(moved_uncat["counts"]["total_unread"], 3);
+    assert_eq!(
+        moved_uncat["counts"]["uncategorized"]
+            .as_array()
+            .map_or(0, Vec::len),
+        1
+    );
+    assert_eq!(moved_uncat["counts"]["uncategorized"][0]["unread_count"], 3);
+    assert_eq!(folder_unread(&moved_uncat["counts"], beta_id), Some(0));
+
+    // Once uncategorized has a feed, `.is-empty` should no longer be set.
+    let (status, _, html_after) = send(app.clone(), Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html_after.contains("sidebar-section sidebar-uncategorized\""));
+    assert!(!html_after.contains("sidebar-uncategorized is-empty"));
+}
+
+#[tokio::test]
+async fn sidebar_drag_drop_markup_and_patch_feed_returns_updated_counts() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    let (status, _, alpha_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Alpha" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alpha_id = parse_json(&alpha_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, beta_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Beta" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let beta_id = parse_json(&beta_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, feed_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "folder_id": alpha_id,
+            "fetch_full_text": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let feed_id = parse_json(&feed_body)["feed"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    // When all feeds are assigned to folders, Uncategorized renders with `.is-empty`.
+    let (status, _, html) = send(app.clone(), Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let feed_link_needle =
+        format!("<a class=\"sidebar-feed-link\" href=\"/stream/feed/{feed_id}\"");
+    let Some(feed_link_start) = html.find(&feed_link_needle) else {
+        panic!("missing sidebar feed link for {feed_id}");
+    };
+    let feed_link_end = html[feed_link_start..]
+        .find('>')
+        .map_or(html.len(), |offset| feed_link_start + offset);
+    let feed_link_tag = &html[feed_link_start..feed_link_end];
+    assert!(
+        feed_link_tag.contains("draggable=\"true\""),
+        "expected draggable=\"true\" on a.sidebar-feed-link, got: {feed_link_tag}"
+    );
+    assert!(
+        !feed_link_tag.contains("draggable=\"false\""),
+        "unexpected draggable=\"false\" on a.sidebar-feed-link: {feed_link_tag}"
+    );
+    assert!(
+        !html.contains("<li class=\"sidebar-feed\" draggable=\"true\""),
+        "li.sidebar-feed should not carry draggable=\"true\""
+    );
+    assert!(!html.contains("draggable=\"false\""));
+    assert!(
+        html.contains("class=\"drag-handle\""),
+        "expected subtle drag grip handle in sidebar feed item"
+    );
+    assert!(html.contains(&format!("data-drop-folder-id=\"{alpha_id}\"")));
+    assert!(html.contains(&format!("data-drop-folder-id=\"{beta_id}\"")));
+    assert!(html.contains("data-drop-folder-id=\"\""));
+    assert!(html.contains("data-drop-folder-name=\"Alpha\""));
+    assert!(html.contains("data-drop-folder-name=\"Uncategorized\""));
+    assert!(html.contains(&format!("data-folder-feed-list=\"{alpha_id}\"")));
+    assert!(html.contains("data-folder-feed-list=\"\""));
+    assert!(html.contains("data-feed-title=\"Mock Engineering Blog\""));
+    assert!(html.contains(&format!("data-folder-id=\"{alpha_id}\"")));
+    assert!(html.contains("sidebar-uncategorized is-empty"));
+
+    assert_sidebar_drag_drop_counts(&app, &alpha_id, &beta_id, &feed_id).await;
 }

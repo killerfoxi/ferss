@@ -217,6 +217,8 @@ pub struct UpdateFeedRequest {
 pub struct FeedResponse {
     /// Updated feed metadata.
     pub feed: Feed,
+    /// Updated sidebar summary counts reflecting folder assignment changes.
+    pub counts: SidebarSummary,
 }
 
 /// Updates feed display title, folder assignment, or auto full-text setting (`PATCH /api/feeds/{id}`).
@@ -259,7 +261,8 @@ pub async fn update_feed(
             UnixMillis::now(),
         )
         .await?;
-    Ok(Json(FeedResponse { feed }))
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(FeedResponse { feed, counts }))
 }
 
 /// Response body for `DELETE /api/feeds/{id}` and `DELETE /api/folders/{id}`.

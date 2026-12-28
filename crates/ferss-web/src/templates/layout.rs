@@ -1,14 +1,16 @@
 //! Shared document shell, top toolbar, collapsible sidebar, modals, and error page.
 
 use ferss_core::{
-    FeedId, FeedOverview, FolderId, ReadFilter, SidebarSummary, SortOrder, StreamScope,
-    StreamViewMode, UiPreferences,
+    FeedId, FeedOverview, FolderId, FolderOverview, ReadFilter, SidebarSummary, SortOrder,
+    StreamScope, StreamViewMode, UiPreferences,
 };
 use maud::{DOCTYPE, Html, html};
 
 use super::{feed_is_failing, monogram, monogram_hue, stream_url};
 
 const THEME_INIT_SCRIPT: &str = r#"(function(){try{var t=localStorage.getItem("ferss-theme");if(t==="dark"||t==="light"){document.documentElement.dataset.theme=t;}else if(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches){document.documentElement.dataset.theme="dark";}else{document.documentElement.dataset.theme="light";}}catch(_){document.documentElement.dataset.theme="light";}})();"#;
+
+const DRAG_HANDLE_SVG: &str = r#"<svg width="8" height="12" viewBox="0 0 8 12" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="2" cy="2" r="1.1"/><circle cx="6" cy="2" r="1.1"/><circle cx="2" cy="6" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="2" cy="10" r="1.1"/><circle cx="6" cy="10" r="1.1"/></svg>"#;
 
 /// Which top-level navigation item is currently active in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,41 +357,23 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
                     div.sidebar-section {
                         h2.sidebar-heading { "Folders" }
                         @for folder_ov in &summary.folders {
-                            @let folder_id = folder_ov.folder.id;
-                            details.sidebar-folder open
-                                data-folder-id=(folder_id)
-                                data-unread-count=(folder_ov.unread_count)
-                            {
-                                summary.sidebar-folder-summary {
-                                    a.sidebar-folder-link.is-active[active == ActiveNav::Folder(folder_id)]
-                                        href=(format!("/stream/folder/{folder_id}"))
-                                    {
-                                        span.sidebar-label { (folder_ov.folder.name.as_str()) }
-                                        span.sidebar-count.is-zero[folder_ov.unread_count == 0]
-                                            data-folder-unread-id=(folder_id)
-                                        {
-                                            (folder_ov.unread_count)
-                                        }
-                                    }
-                                }
-                                ul.sidebar-feed-list {
-                                    @for feed_ov in &folder_ov.feeds {
-                                        (sidebar_feed_item(feed_ov, active))
-                                    }
-                                }
-                            }
+                            (sidebar_folder(folder_ov, active))
                         }
                     }
                 }
 
-                @if !summary.uncategorized.is_empty() {
-                    div.sidebar-section {
+                @if !summary.folders.is_empty() || !summary.uncategorized.is_empty() {
+                    div.sidebar-section.sidebar-uncategorized.is-empty[summary.uncategorized.is_empty()]
+                        data-drop-folder-id=""
+                        data-drop-folder-name="Uncategorized"
+                    {
                         h2.sidebar-heading { "Uncategorized" }
-                        ul.sidebar-feed-list {
+                        ul.sidebar-feed-list data-folder-feed-list="" {
                             @for feed_ov in &summary.uncategorized {
                                 (sidebar_feed_item(feed_ov, active))
                             }
                         }
+                        p.sidebar-drop-hint { "Drop here to remove from folder" }
                     }
                 }
 
@@ -402,21 +386,59 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
     }
 }
 
+fn sidebar_folder(folder_ov: &FolderOverview, active: ActiveNav) -> Html {
+    let folder_id = folder_ov.folder.id;
+    html! {
+        details.sidebar-folder open
+            data-folder-id=(folder_id)
+            data-drop-folder-id=(folder_id)
+            data-drop-folder-name=(folder_ov.folder.name.as_str())
+            data-unread-count=(folder_ov.unread_count)
+        {
+            summary.sidebar-folder-summary {
+                a.sidebar-folder-link.is-active[active == ActiveNav::Folder(folder_id)]
+                    href=(format!("/stream/folder/{folder_id}"))
+                {
+                    span.sidebar-label { (folder_ov.folder.name.as_str()) }
+                    span.sidebar-count.is-zero[folder_ov.unread_count == 0]
+                        data-folder-unread-id=(folder_id)
+                    {
+                        (folder_ov.unread_count)
+                    }
+                }
+            }
+            ul.sidebar-feed-list data-folder-feed-list=(folder_id) {
+                @for feed_ov in &folder_ov.feeds {
+                    (sidebar_feed_item(feed_ov, active))
+                }
+            }
+        }
+    }
+}
+
 fn sidebar_feed_item(feed_ov: &FeedOverview, active: ActiveNav) -> Html {
     let feed = &feed_ov.feed;
     let title = feed.display_title();
     let is_failing = feed_is_failing(feed);
     let hue = monogram_hue(title);
+    let folder_id_attr = feed.folder_id.map_or_else(String::new, |id| id.to_string());
 
     html! {
         li.sidebar-feed
             data-feed-id=(feed.id)
+            data-folder-id=(folder_id_attr)
+            data-feed-title=(title)
             data-unread-count=(feed_ov.unread_count)
         {
             a.sidebar-feed-link.is-active[active == ActiveNav::Feed(feed.id)]
                 href=(format!("/stream/feed/{}", feed.id))
                 title=(title)
+                draggable="true"
             {
+                span.drag-handle aria-hidden="true" {
+                    // XSS-SAFETY: `DRAG_HANDLE_SVG` is a compile-time constant decorative grip icon.
+                    (Html::from_already_escaped_const(DRAG_HANDLE_SVG))
+                }
                 span.monogram.(format!("monogram-{hue}")) aria-hidden="true" {
                     (monogram(title))
                 }
