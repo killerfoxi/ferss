@@ -528,6 +528,7 @@ kbd {
 }
 
 .sidebar-folder {
+  position: relative;
   margin-bottom: 2px;
 }
 
@@ -559,6 +560,7 @@ kbd {
 .sidebar-folder-summary > .sidebar-folder-link {
   flex: 1;
   min-width: 0;
+  gap: 6px;
   font-weight: 600;
   padding-left: 3px;
 }
@@ -584,10 +586,6 @@ kbd {
   gap: 6px;
 }
 
-.sidebar-feed-link[draggable="true"] {
-  cursor: grab;
-}
-
 .drag-handle {
   display: inline-flex;
   align-items: center;
@@ -602,20 +600,26 @@ kbd {
 }
 
 .sidebar-feed-link:hover .drag-handle,
-.sidebar-feed.is-dragging .drag-handle {
+.sidebar-feed.is-dragging .drag-handle,
+.sidebar-folder-link:hover .drag-handle,
+.sidebar-folder.is-dragging .drag-handle {
   opacity: 0.75;
 }
 
-.sidebar-feed.is-dragging .drag-handle {
+.sidebar-feed.is-dragging .drag-handle,
+.sidebar-folder.is-dragging .drag-handle {
   cursor: grabbing;
 }
 
-.sidebar-feed.is-dragging {
+.sidebar-feed.is-dragging,
+.sidebar-folder.is-dragging {
   opacity: 0.45;
 }
 
 .sidebar-feed.is-dragging,
-.sidebar-feed.is-dragging > .sidebar-feed-link {
+.sidebar-feed.is-dragging > .sidebar-feed-link,
+.sidebar-folder.is-dragging,
+.sidebar-folder.is-dragging > .sidebar-folder-summary > .sidebar-folder-link {
   cursor: grabbing;
 }
 
@@ -634,6 +638,27 @@ kbd {
   background: var(--accent-soft);
   outline: 1.5px dashed var(--accent);
   outline-offset: 1px;
+}
+
+.sidebar-folder.is-drop-before::before,
+.sidebar-folder.is-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.sidebar-folder.is-drop-before::before {
+  top: -2px;
+}
+
+.sidebar-folder.is-drop-after::after {
+  bottom: -2px;
 }
 
 .sidebar-drop-hint {

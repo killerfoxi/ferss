@@ -798,3 +798,95 @@ async fn ui_preferences_default_save_and_persist_across_reopen() -> TestResult {
     assert_eq!(reopened.ui_preferences().await?, desired);
     Ok(())
 }
+
+#[tokio::test]
+async fn folder_reordering_persists_emits_sync_event_and_rejects_invalid_ids() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(10_000);
+
+    let alpha = store.create_folder(FolderName::parse("Alpha")?, t0).await?;
+    let beta = store.create_folder(FolderName::parse("Beta")?, t0).await?;
+    let gamma = store.create_folder(FolderName::parse("Gamma")?, t0).await?;
+
+    // Empty reorder is a clean no-op and emits no extra sync event.
+    let initial_events = store.list_unsynced_events(20).await?.len();
+    store
+        .reorder_folders(&[], UnixMillis::from_millis(11_000))
+        .await?;
+    assert_eq!(store.list_unsynced_events(20).await?.len(), initial_events);
+
+    // Duplicate IDs are rejected before touching the database.
+    let dup_err = store
+        .reorder_folders(
+            &[gamma.id, alpha.id, gamma.id],
+            UnixMillis::from_millis(12_000),
+        )
+        .await;
+    assert!(matches!(
+        dup_err,
+        Err(ferss_core::ReorderFoldersError::DuplicateFolder { folder_id }) if folder_id == gamma.id
+    ));
+
+    // Unknown ID rolls back earlier updates in the same transaction.
+    let missing_id = FolderId::new();
+    let missing_err = store
+        .reorder_folders(&[gamma.id, missing_id], UnixMillis::from_millis(12_500))
+        .await;
+    assert!(matches!(
+        missing_err,
+        Err(ferss_core::ReorderFoldersError::NotFound { folder_id }) if folder_id == missing_id
+    ));
+    let unchanged_ids: Vec<FolderId> = store
+        .list_folders()
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(unchanged_ids, vec![alpha.id, beta.id, gamma.id]);
+
+    // Valid reorder updates both list_folders() and sidebar_summary().
+    let new_order = vec![gamma.id, alpha.id, beta.id];
+    store
+        .reorder_folders(&new_order, UnixMillis::from_millis(13_000))
+        .await?;
+
+    let listed_ids: Vec<FolderId> = store
+        .list_folders()
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(listed_ids, new_order);
+    let summary_ids: Vec<FolderId> = store
+        .sidebar_summary()
+        .await?
+        .folders
+        .into_iter()
+        .map(|f| f.folder.id)
+        .collect();
+    assert_eq!(summary_ids, new_order);
+
+    let events = store.list_unsynced_events(20).await?;
+    assert_eq!(events.len(), initial_events + 1);
+    let last_event = events.last().ok_or("missing reorder sync event")?;
+    assert_eq!(last_event.entity_type, SyncEntityType::Folder);
+    assert_eq!(last_event.entity_id, "folders");
+    assert_eq!(last_event.op.op_name(), "reorder_folders");
+    assert_eq!(
+        last_event.op,
+        SyncOp::ReorderFolders {
+            folder_ids: new_order,
+        }
+    );
+
+    // Partial reorder appends omitted active folders cleanly with contiguous sort_order.
+    store
+        .reorder_folders(&[beta.id, alpha.id], UnixMillis::from_millis(14_000))
+        .await?;
+    let after_partial = store.list_folders().await?;
+    let partial_ids: Vec<FolderId> = after_partial.iter().map(|f| f.id).collect();
+    let partial_orders: Vec<i64> = after_partial.iter().map(|f| f.sort_order).collect();
+    assert_eq!(partial_ids, vec![beta.id, alpha.id, gamma.id]);
+    assert_eq!(partial_orders, vec![0, 1, 2]);
+    Ok(())
+}

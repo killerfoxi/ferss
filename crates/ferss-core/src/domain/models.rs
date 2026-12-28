@@ -574,6 +574,11 @@ pub enum SyncOp {
     },
     /// User deleted a folder (tombstone).
     DeleteFolder,
+    /// User reordered folders in the sidebar.
+    ReorderFolders {
+        /// Ordered list of active folder IDs.
+        folder_ids: Vec<FolderId>,
+    },
     /// User marked a single entry read.
     MarkRead {
         /// Deterministic cross-device entry UID.
@@ -608,6 +613,7 @@ impl SyncOp {
             Self::CreateFolder { .. } => "create_folder",
             Self::RenameFolder { .. } => "rename_folder",
             Self::DeleteFolder => "delete_folder",
+            Self::ReorderFolders { .. } => "reorder_folders",
             Self::MarkRead { .. } => "mark_read",
             Self::MarkUnread { .. } => "mark_unread",
             Self::MarkAllReadBefore { .. } => "mark_all_read_before",

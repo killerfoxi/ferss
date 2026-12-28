@@ -29,7 +29,9 @@ pub use feeds::{
     ListFeedsError, RecordPollError, SubscribeFeedError, UnsubscribeFeedError, UpdateFeedError,
     UpdateFeedUrlError,
 };
-pub use folders::{CreateFolderError, DeleteFolderError, ListFoldersError, RenameFolderError};
+pub use folders::{
+    CreateFolderError, DeleteFolderError, ListFoldersError, RenameFolderError, ReorderFoldersError,
+};
 pub use migrations::{MigrationError, SCHEMA_VERSION};
 pub use rows::RowDecodeError;
 pub use session::{ClearNewMarkersError, PreferencesError, SessionError, SidebarSummaryError};

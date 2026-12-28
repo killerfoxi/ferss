@@ -12,7 +12,7 @@ pub mod service;
 pub use content::{
     ExtractArticleError, ExtractedArticle, extract_full_article, extract_plain_text, sanitize_html,
 };
-pub use db::{PreferencesError, Store};
+pub use db::{PreferencesError, ReorderFoldersError, Store};
 pub use discovery::{
     DiscoverFeedsError, DiscoveredFeed, discover_feeds, extract_html_feed_links,
     extract_youtube_channel_id, transform_known_platform_urls,

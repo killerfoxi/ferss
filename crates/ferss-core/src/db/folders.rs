@@ -1,5 +1,7 @@
 //! Folder CRUD operations with soft-delete tombstones and `sync_events` emission.
 
+use std::collections::HashSet;
+
 use thiserror::Error;
 use turso::transaction::TransactionBehavior;
 
@@ -64,6 +66,32 @@ pub enum DeleteFolderError {
     Database(#[from] turso::Error),
     /// Failed to serialize or write the sync event.
     #[error("failed to record delete_folder sync event")]
+    SyncEvent(#[source] AppendSyncEventError),
+}
+
+/// Error returned when reordering folders fails.
+#[derive(Debug, Error)]
+pub enum ReorderFoldersError {
+    /// The input slice contained the same folder ID more than once.
+    #[error("duplicate folder {folder_id} in reorder request")]
+    DuplicateFolder {
+        /// Duplicated folder ID.
+        folder_id: FolderId,
+    },
+    /// No active folder matched the given ID.
+    #[error("folder {folder_id} not found")]
+    NotFound {
+        /// Missing folder ID.
+        folder_id: FolderId,
+    },
+    /// Database operation failed.
+    #[error("failed to reorder folders")]
+    Database(#[from] turso::Error),
+    /// Row decoding failed.
+    #[error(transparent)]
+    Decode(#[from] RowDecodeError),
+    /// Failed to serialize or write the sync event.
+    #[error("failed to record reorder_folders sync event")]
     SyncEvent(#[source] AppendSyncEventError),
 }
 
@@ -263,6 +291,95 @@ impl Store {
         )
         .await
         .map_err(DeleteFolderError::SyncEvent)?;
+
+        tx.commit().await?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// Updates `sort_order` for the given active folders atomically and emits a
+    /// `reorder_folders` sync event in the same transaction.
+    ///
+    /// Any active folders omitted from `folder_ids` are placed after them in their existing
+    /// relative order so `sort_order` stays contiguous and never collides.
+    ///
+    /// # Errors
+    /// Returns [`ReorderFoldersError`] if `folder_ids` contains duplicates, references a missing
+    /// or deleted folder, or if the database read/write fails.
+    pub async fn reorder_folders(
+        &self,
+        folder_ids: &[FolderId],
+        now: UnixMillis,
+    ) -> Result<(), ReorderFoldersError> {
+        let mut seen = HashSet::with_capacity(folder_ids.len());
+        if let Some(&folder_id) = folder_ids.iter().find(|&&id| !seen.insert(id)) {
+            return Err(ReorderFoldersError::DuplicateFolder { folder_id });
+        }
+        if folder_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let now_ms = now.as_millis();
+
+        for (idx, &folder_id) in folder_ids.iter().enumerate() {
+            let sort_order = i64::try_from(idx).unwrap_or(i64::MAX);
+            let folder_id_str = folder_id.to_string();
+            let affected = tx
+                .execute(
+                    "UPDATE folders SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                    (sort_order, now_ms, folder_id_str.as_str()),
+                )
+                .await?;
+            if affected == 0 {
+                return Err(ReorderFoldersError::NotFound { folder_id });
+            }
+        }
+
+        // Append any active folders omitted from the request in their existing relative order
+        // so `sort_order` stays contiguous and requested folders never tie with omitted ones.
+        let mut existing_rows = tx
+            .query(
+                "SELECT id FROM folders WHERE deleted_at IS NULL ORDER BY sort_order ASC, LOWER(name) ASC",
+                (),
+            )
+            .await?;
+        let mut trailing_ids = Vec::new();
+        while let Some(row) = existing_rows.next().await? {
+            let id = rows::parse_id::<FolderId>(&row, 0, "folders.id")?;
+            if !seen.contains(&id) {
+                trailing_ids.push(id);
+            }
+        }
+        drop(existing_rows);
+
+        for (offset, folder_id) in trailing_ids.into_iter().enumerate() {
+            let sort_order =
+                i64::try_from(folder_ids.len().saturating_add(offset)).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE folders SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                (sort_order, now_ms, folder_id.to_string()),
+            )
+            .await?;
+        }
+
+        let hlc = self.next_hlc(now);
+        let op = SyncOp::ReorderFolders {
+            folder_ids: folder_ids.to_vec(),
+        };
+        append_sync_event(
+            &tx,
+            self.device_id,
+            &hlc,
+            SyncEntityType::Folder,
+            "folders",
+            &op,
+        )
+        .await
+        .map_err(ReorderFoldersError::SyncEvent)?;
 
         tx.commit().await?;
         drop(conn);

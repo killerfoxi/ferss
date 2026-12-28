@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use ferss_core::db::{
     ClearNewMarkersError, CreateFolderError, DeleteFolderError, ListFeedsError, ListFoldersError,
-    MarkAllReadError, PreferencesError, QueryStreamError, RenameFolderError, SearchEntriesError,
-    SessionError, SetEntriesReadError, SidebarSummaryError, SubscribeFeedError,
+    MarkAllReadError, PreferencesError, QueryStreamError, RenameFolderError, ReorderFoldersError,
+    SearchEntriesError, SessionError, SetEntriesReadError, SidebarSummaryError, SubscribeFeedError,
     UnsubscribeFeedError, UpdateFeedError,
 };
 use ferss_core::{
@@ -298,6 +298,18 @@ impl From<DeleteFolderError> for WebError {
             DeleteFolderError::Database(_) | DeleteFolderError::SyncEvent(_) => {
                 Self::internal(err.to_string())
             }
+        }
+    }
+}
+
+impl From<ReorderFoldersError> for WebError {
+    fn from(err: ReorderFoldersError) -> Self {
+        match err {
+            ReorderFoldersError::DuplicateFolder { .. } => Self::bad_request(err.to_string()),
+            ReorderFoldersError::NotFound { .. } => Self::not_found(err.to_string()),
+            ReorderFoldersError::Database(_)
+            | ReorderFoldersError::Decode(_)
+            | ReorderFoldersError::SyncEvent(_) => Self::internal(err.to_string()),
         }
     }
 }

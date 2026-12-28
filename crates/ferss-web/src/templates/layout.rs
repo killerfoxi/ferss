@@ -359,8 +359,10 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
                 @if !summary.folders.is_empty() {
                     div.sidebar-section {
                         h2.sidebar-heading { "Folders" }
-                        @for folder_ov in &summary.folders {
-                            (sidebar_folder(folder_ov, active))
+                        div.sidebar-folder-list data-folder-list {
+                            @for folder_ov in &summary.folders {
+                                (sidebar_folder(folder_ov, active))
+                            }
                         }
                     }
                 }
@@ -401,7 +403,12 @@ fn sidebar_folder(folder_ov: &FolderOverview, active: ActiveNav) -> Html {
             summary.sidebar-folder-summary {
                 a.sidebar-folder-link.is-active[active == ActiveNav::Folder(folder_id)]
                     href=(format!("/stream/folder/{folder_id}"))
+                    draggable="true"
                 {
+                    span.drag-handle aria-hidden="true" {
+                        // XSS-SAFETY: `DRAG_HANDLE_SVG` is a compile-time constant decorative grip icon.
+                        (Html::from_already_escaped_const(DRAG_HANDLE_SVG))
+                    }
                     span.sidebar-label { (folder_ov.folder.name.as_str()) }
                     span.sidebar-count.is-zero[folder_ov.unread_count == 0]
                         data-folder-unread-id=(folder_id)

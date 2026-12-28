@@ -1238,3 +1238,127 @@ async fn sidebar_drag_drop_markup_and_patch_feed_returns_updated_counts() {
 
     assert_sidebar_drag_drop_counts(&app, &alpha_id, &beta_id, &feed_id).await;
 }
+
+fn assert_folder_reorder_markup(html: &str, alpha_id: &str, beta_id: &str) {
+    assert!(html.contains("class=\"sidebar-folder-list\" data-folder-list"));
+    assert!(html.contains("data-drop-folder-name=\"Alpha\""));
+    assert!(html.contains("data-drop-folder-name=\"Beta\""));
+    for folder_id in [alpha_id, beta_id] {
+        let needle =
+            format!("<a class=\"sidebar-folder-link\" href=\"/stream/folder/{folder_id}\"");
+        let Some(start) = html.find(&needle) else {
+            panic!("missing sidebar folder link for {folder_id}");
+        };
+        let end = html[start..]
+            .find("</a>")
+            .map_or(html.len(), |offset| start + offset);
+        let snippet = &html[start..end];
+        assert!(
+            snippet.contains("draggable=\"true\""),
+            "expected draggable=\"true\" on a.sidebar-folder-link: {snippet}"
+        );
+        assert!(
+            snippet.contains("class=\"drag-handle\""),
+            "expected .drag-handle inside a.sidebar-folder-link: {snippet}"
+        );
+    }
+
+    let alpha_pos = html
+        .find("data-drop-folder-name=\"Alpha\"")
+        .unwrap_or(usize::MAX);
+    let beta_pos = html.find("data-drop-folder-name=\"Beta\"").unwrap_or(0);
+    assert!(alpha_pos < beta_pos);
+}
+
+#[tokio::test]
+async fn sidebar_folder_reorder_markup_api_persistence_and_errors() {
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    let (status, _, alpha_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Alpha" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alpha_id = parse_json(&alpha_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, beta_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders",
+        Some(json!({ "name": "Beta" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let beta_id = parse_json(&beta_body)["folder"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (status, _, html) = send(app.clone(), Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_folder_reorder_markup(&html, &alpha_id, &beta_id);
+
+    // Duplicate folder IDs -> 400 Bad Request.
+    let (status, _, dup_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders/reorder",
+        Some(json!({ "folder_ids": [beta_id, beta_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(parse_json(&dup_body)["error"].is_string());
+
+    // Malformed folder ID -> 400 Bad Request.
+    let (status, _, bad_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders/reorder",
+        Some(json!({ "folder_ids": ["not-a-uuid"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(parse_json(&bad_body)["error"].is_string());
+
+    // Unknown folder ID -> 404 Not Found.
+    let unknown_id = ferss_core::FolderId::new().to_string();
+    let (status, _, missing_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders/reorder",
+        Some(json!({ "folder_ids": [beta_id, unknown_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(parse_json(&missing_body)["error"].is_string());
+
+    // Valid reorder reverses Alpha and Beta and persists in GET /.
+    let (status, _, reorder_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/folders/reorder",
+        Some(json!({ "folder_ids": [beta_id, alpha_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let counts = &parse_json(&reorder_body)["counts"];
+    assert_eq!(counts["folders"][0]["folder"]["id"], beta_id);
+    assert_eq!(counts["folders"][1]["folder"]["id"], alpha_id);
+
+    let (status, _, html_after) = send(app, Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let beta_pos_after = html_after
+        .find("data-drop-folder-name=\"Beta\"")
+        .unwrap_or(usize::MAX);
+    let alpha_pos_after = html_after
+        .find("data-drop-folder-name=\"Alpha\"")
+        .unwrap_or(0);
+    assert!(beta_pos_after < alpha_pos_after);
+}

@@ -1742,14 +1742,23 @@
     if (!sidebar) return;
 
     const movesInFlight = new Set();
+    let folderReorderInFlight = false;
     let dragState = null;
     let activeDropZone = null;
+    let activeFolderDropTarget = null;
+    let activeFolderDropPosition = null;
     let pendingOpenZone = null;
     let autoOpenTimer = 0;
 
     const closestEl = (target, sel) => {
       const el = target instanceof Element ? target : target?.parentElement;
       return el ? el.closest(sel) : null;
+    };
+
+    const folderDropPosition = (targetFolder, clientY) => {
+      const refEl = targetFolder.querySelector("summary.sidebar-folder-summary") || targetFolder;
+      const rect = refEl.getBoundingClientRect();
+      return clientY < rect.top + rect.height / 2 ? "before" : "after";
     };
 
     function clearAutoOpenTimer() {
@@ -1760,50 +1769,111 @@
       pendingOpenZone = null;
     }
 
+    function clearFolderDropIndicator() {
+      activeFolderDropTarget = null;
+      activeFolderDropPosition = null;
+      for (const el of qsa(".is-drop-before, .is-drop-after", sidebar)) {
+        el.classList.remove("is-drop-before", "is-drop-after");
+      }
+    }
+
     function clearDropHighlight() {
       clearAutoOpenTimer();
       activeDropZone = null;
       for (const el of qsa(".is-drop-target", sidebar)) {
         el.classList.remove("is-drop-target");
       }
+      clearFolderDropIndicator();
     }
 
     function resetDrag() {
-      if (dragState?.feedEl) {
+      if (dragState?.kind === "feed" && dragState.feedEl) {
         dragState.feedEl.classList.remove("is-dragging");
+      } else if (dragState?.kind === "folder" && dragState.folderEl) {
+        dragState.folderEl.classList.remove("is-dragging");
       }
       dragState = null;
-      sidebar.classList.remove("is-dragging-feed");
+      sidebar.classList.remove("is-dragging-feed", "is-dragging-folder");
       clearDropHighlight();
     }
 
     sidebar.addEventListener("dragstart", (event) => {
       const feedEl = closestEl(event.target, "li.sidebar-feed[data-feed-id]");
-      if (!feedEl || !sidebar.contains(feedEl)) return;
-      const feedId = feedEl.dataset.feedId || "";
-      if (!feedId || movesInFlight.has(feedId)) {
+      if (feedEl && sidebar.contains(feedEl)) {
+        const feedId = feedEl.dataset.feedId || "";
+        if (!feedId || movesInFlight.has(feedId)) {
+          event.preventDefault();
+          return;
+        }
+
+        resetDrag();
+        dragState = {
+          kind: "feed",
+          feedEl,
+          feedId,
+          feedTitle: feedEl.dataset.feedTitle || "",
+          sourceFolderId: feedEl.dataset.folderId || "",
+        };
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("application/x-ferss-feed", feedId);
+          event.dataTransfer.setData("text/plain", feedId);
+        }
+        feedEl.classList.add("is-dragging");
+        sidebar.classList.add("is-dragging-feed");
+        return;
+      }
+
+      const folderLink = closestEl(event.target, "a.sidebar-folder-link");
+      if (!folderLink || !sidebar.contains(folderLink)) return;
+      const folderEl = closestEl(folderLink, "details.sidebar-folder[data-folder-id]");
+      if (!folderEl || !sidebar.contains(folderEl)) return;
+      const folderId = folderEl.dataset.folderId || "";
+      if (!folderId || folderReorderInFlight) {
         event.preventDefault();
         return;
       }
 
       resetDrag();
       dragState = {
-        feedEl,
-        feedId,
-        feedTitle: feedEl.dataset.feedTitle || "",
-        sourceFolderId: feedEl.dataset.folderId || "",
+        kind: "folder",
+        folderEl,
+        folderId,
       };
       if (event.dataTransfer) {
         event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("application/x-ferss-feed", feedId);
-        event.dataTransfer.setData("text/plain", feedId);
+        event.dataTransfer.setData("application/x-ferss-folder", folderId);
+        event.dataTransfer.setData("text/plain", folderId);
       }
-      feedEl.classList.add("is-dragging");
-      sidebar.classList.add("is-dragging-feed");
+      folderEl.classList.add("is-dragging");
+      sidebar.classList.add("is-dragging-folder");
     });
 
     const handleDragOver = (event) => {
       if (!dragState) return;
+
+      if (dragState.kind === "folder") {
+        const targetFolder = closestEl(event.target, "details.sidebar-folder[data-folder-id]");
+        if (!targetFolder || !sidebar.contains(targetFolder) || targetFolder === dragState.folderEl) {
+          clearFolderDropIndicator();
+          return;
+        }
+
+        event.preventDefault();
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = "move";
+        }
+
+        const position = folderDropPosition(targetFolder, event.clientY);
+        if (activeFolderDropTarget !== targetFolder || activeFolderDropPosition !== position) {
+          clearFolderDropIndicator();
+          activeFolderDropTarget = targetFolder;
+          activeFolderDropPosition = position;
+          targetFolder.classList.add(position === "before" ? "is-drop-before" : "is-drop-after");
+        }
+        return;
+      }
+
       const zone = closestEl(event.target, "[data-drop-folder-id]");
       if (!zone || !sidebar.contains(zone)) return;
 
@@ -1821,7 +1891,7 @@
         if (zone.matches("details.sidebar-folder:not([open])")) {
           pendingOpenZone = zone;
           autoOpenTimer = window.setTimeout(() => {
-            if (pendingOpenZone === zone && dragState) {
+            if (pendingOpenZone === zone && dragState?.kind === "feed") {
               zone.open = true;
             }
             autoOpenTimer = 0;
@@ -1836,6 +1906,19 @@
 
     sidebar.addEventListener("dragleave", (event) => {
       if (!dragState) return;
+
+      if (dragState.kind === "folder") {
+        const targetFolder = closestEl(event.target, "details.sidebar-folder[data-folder-id]");
+        if (!targetFolder || !sidebar.contains(targetFolder)) return;
+        if (event.relatedTarget && targetFolder.contains(event.relatedTarget)) return;
+        targetFolder.classList.remove("is-drop-before", "is-drop-after");
+        if (activeFolderDropTarget === targetFolder) {
+          activeFolderDropTarget = null;
+          activeFolderDropPosition = null;
+        }
+        return;
+      }
+
       const zone = closestEl(event.target, "[data-drop-folder-id]");
       if (!zone || !sidebar.contains(zone)) return;
       if (event.relatedTarget && zone.contains(event.relatedTarget)) return;
@@ -1850,6 +1933,67 @@
 
     sidebar.addEventListener("drop", async (event) => {
       if (!dragState) return;
+
+      if (dragState.kind === "folder") {
+        const targetFolder = closestEl(event.target, "details.sidebar-folder[data-folder-id]");
+        const folderList = qs("[data-folder-list]", sidebar);
+        if (
+          !targetFolder ||
+          !sidebar.contains(targetFolder) ||
+          targetFolder === dragState.folderEl ||
+          !folderList
+        ) {
+          resetDrag();
+          return;
+        }
+
+        event.preventDefault();
+        const { folderEl } = dragState;
+        const position =
+          activeFolderDropTarget === targetFolder && activeFolderDropPosition
+            ? activeFolderDropPosition
+            : folderDropPosition(targetFolder, event.clientY);
+        resetDrag();
+
+        if (folderReorderInFlight) return;
+
+        const prevOrder = qsa(":scope > details.sidebar-folder", folderList);
+        const prevIds = prevOrder.map((el) => el.dataset.folderId || "");
+        if (position === "before") {
+          folderList.insertBefore(folderEl, targetFolder);
+        } else {
+          folderList.insertBefore(folderEl, targetFolder.nextSibling);
+        }
+
+        const folderIds = qsa(":scope > details.sidebar-folder[data-folder-id]", folderList).map(
+          (el) => el.dataset.folderId || ""
+        );
+        const unchanged =
+          folderIds.length === prevIds.length &&
+          folderIds.every((id, idx) => id === prevIds[idx]);
+        if (unchanged) return;
+
+        folderReorderInFlight = true;
+        folderEl.setAttribute("aria-busy", "true");
+        try {
+          const res = await api("/api/folders/reorder", {
+            method: "POST",
+            body: { folder_ids: folderIds },
+          });
+          if (res?.counts) applyCounts(res.counts);
+          toast("Folder order saved");
+        } catch (err) {
+          for (const el of prevOrder) {
+            folderList.appendChild(el);
+          }
+          toast(err.message, { type: "error" });
+        } finally {
+          folderReorderInFlight = false;
+          folderEl.removeAttribute("aria-busy");
+        }
+        return;
+      }
+
       const zone = closestEl(event.target, "[data-drop-folder-id]");
       if (!zone || !sidebar.contains(zone)) {
         resetDrag();

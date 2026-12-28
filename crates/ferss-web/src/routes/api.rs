@@ -415,6 +415,42 @@ pub async fn delete_folder(
     }))
 }
 
+/// Request body for `POST /api/folders/reorder`.
+#[derive(Debug, Deserialize)]
+pub struct ReorderFoldersRequest {
+    /// Ordered list of active folder IDs.
+    pub folder_ids: Vec<String>,
+}
+
+/// Response body for `POST /api/folders/reorder`.
+#[derive(Debug, Serialize)]
+pub struct ReorderFoldersResponse {
+    /// Updated sidebar summary reflecting the new folder order.
+    pub counts: SidebarSummary,
+}
+
+/// Persists a new display order for sidebar folders (`POST /api/folders/reorder`).
+///
+/// # Errors
+/// Returns [`ApiError`] if any ID is invalid, duplicated, missing, or persistence fails.
+pub async fn reorder_folders(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ReorderFoldersRequest>,
+) -> Result<Json<ReorderFoldersResponse>, ApiError> {
+    let folder_ids = body
+        .folder_ids
+        .into_iter()
+        .map(|raw| raw.parse::<FolderId>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(WebError::from)?;
+    state
+        .store()
+        .reorder_folders(&folder_ids, UnixMillis::now())
+        .await?;
+    let counts = state.store().sidebar_summary().await?;
+    Ok(Json(ReorderFoldersResponse { counts }))
+}
+
 /// Request body for `POST /api/entries/read`.
 #[derive(Debug, Deserialize)]
 pub struct SetEntriesReadRequest {
