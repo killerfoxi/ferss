@@ -786,7 +786,14 @@ pub async fn require_auth(
 fn is_public_asset(path: &str) -> bool {
     matches!(
         path,
-        "/assets/style.css" | "/assets/app.js" | "/assets/logo.svg" | "/assets/favicon.svg"
+        "/assets/style.css"
+            | "/assets/app.js"
+            | "/assets/logo.svg"
+            | "/assets/favicon.svg"
+            | "/assets/fonts/ibm-plex-sans-latin.woff2"
+            | "/assets/fonts/literata-latin.woff2"
+            | "/assets/fonts/ibm-plex-mono-latin-400.woff2"
+            | "/assets/fonts/ibm-plex-mono-latin-600.woff2"
     )
 }
 

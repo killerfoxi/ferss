@@ -7,9 +7,9 @@ use thiserror::Error;
 use turso::transaction::TransactionBehavior;
 
 use crate::domain::{
-    FeedOverview, FolderId, FolderOverview, ParseReadFilterError, ParseSortOrderError,
-    ParseStreamViewModeError, ReadFilter, SessionWatermark, SidebarSummary, SortOrder,
-    StreamViewMode, UiPreferences, UnixMillis,
+    FeedOverview, FolderId, FolderOverview, ParseReadFilterError, ParseReadingFontError,
+    ParseSortOrderError, ParseStreamViewModeError, ReadFilter, ReadingFont, SessionWatermark,
+    SidebarSummary, SortOrder, StreamViewMode, UiPreferences, UnixMillis,
 };
 
 use super::{RowDecodeError, Store, read_meta, read_meta_millis, rows, write_meta};
@@ -18,6 +18,7 @@ const ACTIVITY_THROTTLE_MS: u64 = 60_000;
 const PREF_DEFAULT_VIEW_KEY: &str = "pref_default_view";
 const PREF_DEFAULT_FILTER_KEY: &str = "pref_default_filter";
 const PREF_DEFAULT_SORT_KEY: &str = "pref_default_sort";
+const PREF_READING_FONT_KEY: &str = "pref_reading_font";
 
 /// Error returned when reading or persisting UI preferences fails.
 #[derive(Debug, Error)]
@@ -34,6 +35,9 @@ pub enum PreferencesError {
     /// Stored default sort order could not be parsed.
     #[error("stored default sort preference is invalid")]
     InvalidSort(#[from] ParseSortOrderError),
+    /// Stored reading font preference could not be parsed.
+    #[error("stored reading font preference is invalid")]
+    InvalidReadingFont(#[from] ParseReadingFontError),
 }
 
 /// Error returned when reading or updating session watermark timestamps fails.
@@ -254,6 +258,7 @@ impl Store {
         let raw_view = read_meta(&conn, PREF_DEFAULT_VIEW_KEY).await?;
         let raw_filter = read_meta(&conn, PREF_DEFAULT_FILTER_KEY).await?;
         let raw_sort = read_meta(&conn, PREF_DEFAULT_SORT_KEY).await?;
+        let raw_font = read_meta(&conn, PREF_READING_FONT_KEY).await?;
         drop(conn);
 
         Ok(UiPreferences {
@@ -267,6 +272,10 @@ impl Store {
                 .unwrap_or_default(),
             default_sort: raw_sort
                 .map(|raw| raw.parse::<SortOrder>())
+                .transpose()?
+                .unwrap_or_default(),
+            reading_font: raw_font
+                .map(|raw| raw.parse::<ReadingFont>())
                 .transpose()?
                 .unwrap_or_default(),
         })
@@ -287,6 +296,7 @@ impl Store {
         write_meta(&tx, PREF_DEFAULT_VIEW_KEY, prefs.default_view.as_str()).await?;
         write_meta(&tx, PREF_DEFAULT_FILTER_KEY, prefs.default_filter.as_str()).await?;
         write_meta(&tx, PREF_DEFAULT_SORT_KEY, prefs.default_sort.as_str()).await?;
+        write_meta(&tx, PREF_READING_FONT_KEY, prefs.reading_font.as_str()).await?;
         tx.commit().await?;
         drop(conn);
         Ok(prefs)

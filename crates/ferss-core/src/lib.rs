@@ -25,11 +25,12 @@ pub use domain::{
     EntryUid, EventId, Feed, FeedId, FeedOverview, FeedTitle, FeedUpdate, FeedUrl, Folder,
     FolderId, FolderName, FolderOverview, HlcClock, HlcTimestamp, MAX_USERNAME_LEN, NewEntry,
     NewFeed, ParseEntryUidError, ParseFeedTitleError, ParseFolderNameError, ParseHlcError,
-    ParseIdError, ParseReadFilterError, ParseSortOrderError, ParseStreamViewModeError,
-    ParseSyncEntityTypeError, ParseUrlError, ParseUsernameError, PollSuccess, PruneStats,
-    PurgeFeedStats, ReadFilter, ReadState, RetentionPolicy, SanitizedHtml, SearchHit, SearchQuery,
-    SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope,
-    StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences, UnixMillis, Username,
+    ParseIdError, ParseReadFilterError, ParseReadingFontError, ParseSortOrderError,
+    ParseStreamViewModeError, ParseSyncEntityTypeError, ParseUrlError, ParseUsernameError,
+    PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState, ReadingFont, RetentionPolicy,
+    SanitizedHtml, SearchHit, SearchQuery, SessionWatermark, SidebarSummary, SortOrder, StoreStats,
+    StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType, SyncEvent, SyncOp,
+    UiPreferences, UnixMillis, Username,
 };
 pub use fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedFormat, FeedHttpClient, FeedHttpClientConfig,

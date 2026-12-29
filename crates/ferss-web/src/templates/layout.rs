@@ -1,8 +1,8 @@
 //! Shared document shell, top toolbar, collapsible sidebar, modals, and error page.
 
 use ferss_core::{
-    ArticleUrl, FeedId, FeedOverview, FolderId, FolderOverview, ReadFilter, SidebarSummary,
-    SortOrder, StreamScope, StreamViewMode, UiPreferences,
+    ArticleUrl, FeedId, FeedOverview, FolderId, FolderOverview, ReadFilter, ReadingFont,
+    SidebarSummary, SortOrder, StreamScope, StreamViewMode, UiPreferences,
 };
 use maud::{DOCTYPE, Html, html};
 
@@ -96,7 +96,7 @@ pub fn page_shell(ctx: &PageContext<'_>, main_content: &Html) -> Html {
 
     html! {
         (DOCTYPE)
-        html lang="en" {
+        html lang="en" data-reading-font=(ctx.preferences.reading_font.as_str()) {
             (document_head(ctx.title, ctx.csrf_token))
             body {
                 div.app-shell {
@@ -610,6 +610,21 @@ fn settings_modal(preferences: UiPreferences) -> Html {
                                 }
                                 option value="oldest" selected[preferences.default_sort == SortOrder::OldestFirst] {
                                     "Oldest first"
+                                }
+                            }
+                        }
+
+                        div.field-row {
+                            label.field-label for="settings-reading-font" { "Reading font" }
+                            select #settings-reading-font.select name="reading_font" {
+                                option value="sans" selected[preferences.reading_font == ReadingFont::Sans] {
+                                    "IBM Plex Sans"
+                                }
+                                option value="serif" selected[preferences.reading_font == ReadingFont::Serif] {
+                                    "Literata (editorial serif)"
+                                }
+                                option value="system" selected[preferences.reading_font == ReadingFont::System] {
+                                    "System UI"
                                 }
                             }
                         }

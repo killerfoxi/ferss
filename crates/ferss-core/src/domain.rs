@@ -12,10 +12,11 @@ pub use ids::{
 };
 pub use models::{
     ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, NewEntry, NewFeed,
-    ParseReadFilterError, ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError,
-    PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState, RetentionPolicy, SearchHit,
-    SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope,
-    StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences,
+    ParseReadFilterError, ParseReadingFontError, ParseSortOrderError, ParseStreamViewModeError,
+    ParseSyncEntityTypeError, PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState,
+    ReadingFont, RetentionPolicy, SearchHit, SessionWatermark, SidebarSummary, SortOrder,
+    StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType, SyncEvent,
+    SyncOp, UiPreferences,
 };
 pub use text::{
     EmptySearchQueryError, FeedTitle, FolderName, MAX_USERNAME_LEN, ParseFeedTitleError,

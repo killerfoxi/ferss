@@ -1796,13 +1796,16 @@
         default_view: qs("#settings-default-view")?.value || "expanded",
         default_filter: qs("#settings-default-filter")?.value || "unread",
         default_sort: qs("#settings-default-sort")?.value || "newest",
+        reading_font: qs("#settings-reading-font")?.value || "sans",
       };
       if (saveBtn) {
         saveBtn.disabled = true;
         saveBtn.textContent = "Saving…";
       }
       try {
-        await api("/api/settings", { method: "POST", body: payload });
+        const saved = await api("/api/settings", { method: "POST", body: payload });
+        document.documentElement.dataset.readingFont =
+          saved?.reading_font || payload.reading_font;
         closeModals();
         toast("Settings saved");
         const container = getStreamContainer();

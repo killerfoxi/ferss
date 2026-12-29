@@ -415,6 +415,58 @@ impl FromStr for StreamViewMode {
     }
 }
 
+/// Preferred typeface family for reading article prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingFont {
+    /// Bundled IBM Plex Sans (default).
+    #[default]
+    Sans,
+    /// Bundled Literata editorial serif for long-form reading.
+    Serif,
+    /// Native OS system UI sans-serif.
+    System,
+}
+
+/// Error returned when parsing a [`ReadingFont`] string fails.
+#[derive(Debug, Error)]
+#[error("unknown reading font '{value}'")]
+pub struct ParseReadingFontError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl ReadingFont {
+    /// Returns the canonical serialized value (`"sans"`, `"serif"`, or `"system"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+            Self::System => "system",
+        }
+    }
+}
+
+impl FromStr for ReadingFont {
+    type Err = ParseReadingFontError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("sans") {
+            Ok(Self::Sans)
+        } else if trimmed.eq_ignore_ascii_case("serif") {
+            Ok(Self::Serif)
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Ok(Self::System)
+        } else {
+            Err(ParseReadingFontError {
+                value: s.to_owned(),
+            })
+        }
+    }
+}
+
 /// Persisted user interface reading defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UiPreferences {
@@ -424,6 +476,9 @@ pub struct UiPreferences {
     pub default_filter: ReadFilter,
     /// Default stream sort order (`NewestFirst` or `OldestFirst`).
     pub default_sort: SortOrder,
+    /// Preferred reading typeface family (`Sans`, `Serif`, or `System`).
+    #[serde(default)]
+    pub reading_font: ReadingFont,
 }
 
 /// Parameters for querying a paginated entry stream.

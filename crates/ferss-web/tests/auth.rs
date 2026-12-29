@@ -143,6 +143,36 @@ async fn unauthenticated_requests_are_protected_and_assets_are_public() {
         assert_eq!(status, StatusCode::OK, "expected public asset {asset_path}");
     }
 
+    for font_path in [
+        "/assets/fonts/ibm-plex-sans-latin.woff2",
+        "/assets/fonts/literata-latin.woff2",
+        "/assets/fonts/ibm-plex-mono-latin-400.woff2",
+        "/assets/fonts/ibm-plex-mono-latin-600.woff2",
+    ] {
+        let Ok(font_req) = Request::builder().uri(font_path).body(Body::empty()) else {
+            panic!("request should build");
+        };
+        let Ok(resp) = app.clone().oneshot(font_req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected public font {font_path}"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(ct, "font/woff2", "unexpected Content-Type for {font_path}");
+        let Ok(bytes) = resp.into_body().collect().await else {
+            panic!("font body should collect");
+        };
+        assert!(
+            bytes.to_bytes().starts_with(b"wOF2"),
+            "font {font_path} missing wOF2 signature"
+        );
+    }
+
     let Ok(login_req) = Request::builder().uri("/login").body(Body::empty()) else {
         panic!("request should build");
     };

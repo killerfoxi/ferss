@@ -106,12 +106,12 @@ async fn test_state(page_size: u32) -> Arc<WebState> {
     ))
 }
 
-async fn send(
+async fn send_bytes(
     app: axum::Router,
     method: Method,
     uri: &str,
     body: Option<Value>,
-) -> (StatusCode, String, String) {
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
     let req_result = match body {
         Some(value) => {
             let Ok(encoded) = serde_json::to_vec(&value) else {
@@ -133,16 +133,26 @@ async fn send(
     };
     let Ok(resp) = app.oneshot(req).await;
     let status = resp.status();
-    let content_type = resp
-        .headers()
+    let headers = resp.headers().clone();
+    let Ok(collected) = resp.into_body().collect().await else {
+        panic!("response body should collect");
+    };
+    (status, headers, collected.to_bytes().to_vec())
+}
+
+async fn send(
+    app: axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, String, String) {
+    let (status, headers, bytes) = send_bytes(app, method, uri, body).await;
+    let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let Ok(collected) = resp.into_body().collect().await else {
-        panic!("response body should collect");
-    };
-    let text = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     (status, content_type, text)
 }
 
@@ -260,9 +270,39 @@ async fn static_assets_and_empty_overview_render() {
     assert!(favicon.contains("#1E252B"));
     assert!(favicon.contains("#B55A3C"));
 
+    for font_path in [
+        "/assets/fonts/ibm-plex-sans-latin.woff2",
+        "/assets/fonts/literata-latin.woff2",
+        "/assets/fonts/ibm-plex-mono-latin-400.woff2",
+        "/assets/fonts/ibm-plex-mono-latin-600.woff2",
+    ] {
+        let (status, headers, bytes) = send_bytes(app.clone(), Method::GET, font_path, None).await;
+        assert_eq!(status, StatusCode::OK, "expected font asset {font_path}");
+        let ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(ct, "font/woff2", "unexpected Content-Type for {font_path}");
+        let cache = headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            cache, "public, max-age=31536000, immutable",
+            "unexpected Cache-Control for {font_path}"
+        );
+        assert!(
+            bytes.starts_with(b"wOF2"),
+            "font {font_path} missing wOF2 signature"
+        );
+    }
+
     let (status, ct, html) = send(app, Method::GET, "/", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(ct.contains("text/html"));
+    assert!(html.contains("data-reading-font=\"sans\""));
+    assert!(html.contains("id=\"settings-reading-font\""));
+    assert!(html.contains("<option value=\"sans\" selected>"));
     assert!(html.contains("href=\"/assets/favicon.svg\""));
     assert!(html.contains("src=\"/assets/favicon.svg\""));
     assert!(html.contains("src=\"/assets/logo.svg\""));
@@ -938,10 +978,18 @@ async fn assert_saved_defaults_and_override(app: &axum::Router, folder_id: &str,
         assert!(html.contains("<option value=\"list\" selected>"));
         assert!(html.contains("<option value=\"all\" selected>"));
         assert!(html.contains("<option value=\"oldest\" selected>"));
+        assert!(html.contains("<option value=\"serif\" selected>"));
+        assert!(html.contains("data-reading-font=\"serif\""));
         assert!(!html.contains("<option value=\"expanded\" selected>"));
         assert!(!html.contains("<option value=\"unread\" selected>"));
         assert!(!html.contains("<option value=\"newest\" selected>"));
+        assert!(!html.contains("<option value=\"sans\" selected>"));
     }
+
+    let (status, _, home_html) = send(app.clone(), Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home_html.contains("data-reading-font=\"serif\""));
+    assert!(home_html.contains("<option value=\"serif\" selected>"));
 
     // Fragment pagination API also respects saved defaults when params are omitted.
     let (status, _, frag_body) = send(
@@ -986,7 +1034,8 @@ async fn assert_settings_api_validation_and_save(app: &axum::Router) {
         json!({
             "default_view": "expanded",
             "default_filter": "unread",
-            "default_sort": "newest"
+            "default_sort": "newest",
+            "reading_font": "sans"
         })
     );
 
@@ -997,7 +1046,22 @@ async fn assert_settings_api_validation_and_save(app: &axum::Router) {
         Some(json!({
             "default_view": "grid",
             "default_filter": "unread",
-            "default_sort": "newest"
+            "default_sort": "newest",
+            "reading_font": "sans"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _, _) = send(
+        app.clone(),
+        Method::POST,
+        "/api/settings",
+        Some(json!({
+            "default_view": "expanded",
+            "default_filter": "unread",
+            "default_sort": "newest",
+            "reading_font": "comic_sans"
         })),
     )
     .await;
@@ -1006,7 +1070,8 @@ async fn assert_settings_api_validation_and_save(app: &axum::Router) {
     let updated_prefs = json!({
         "default_view": "list",
         "default_filter": "all",
-        "default_sort": "oldest"
+        "default_sort": "oldest",
+        "reading_font": "serif"
     });
     let (status, _, post_body) = send(
         app.clone(),

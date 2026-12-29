@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use ferss_core::{
     ArticleUrl, EntryIdentity, EntryUid, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId,
-    FolderName, NewEntry, NewFeed, PollSuccess, ReadFilter, RetentionPolicy, SanitizedHtml,
-    SearchQuery, SortOrder, Store, StreamQuery, StreamScope, StreamViewMode, SyncEntityType,
-    SyncOp, UiPreferences, UnixMillis,
+    FolderName, NewEntry, NewFeed, PollSuccess, ReadFilter, ReadingFont, RetentionPolicy,
+    SanitizedHtml, SearchQuery, SortOrder, Store, StreamQuery, StreamScope, StreamViewMode,
+    SyncEntityType, SyncOp, UiPreferences, UnixMillis,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -785,17 +785,22 @@ async fn ui_preferences_default_save_and_persist_across_reopen() -> TestResult {
         default_view: StreamViewMode::List,
         default_filter: ReadFilter::All,
         default_sort: SortOrder::OldestFirst,
+        reading_font: ReadingFont::Serif,
     };
 
     {
         let store = Store::open_local(dir.path()).await?;
-        assert_eq!(store.ui_preferences().await?, UiPreferences::default());
+        let defaults = store.ui_preferences().await?;
+        assert_eq!(defaults, UiPreferences::default());
+        assert_eq!(defaults.reading_font, ReadingFont::Sans);
         assert_eq!(store.save_ui_preferences(desired).await?, desired);
         assert_eq!(store.ui_preferences().await?, desired);
     }
 
     let reopened = Store::open_local(dir.path()).await?;
-    assert_eq!(reopened.ui_preferences().await?, desired);
+    let loaded = reopened.ui_preferences().await?;
+    assert_eq!(loaded, desired);
+    assert_eq!(loaded.reading_font, ReadingFont::Serif);
     Ok(())
 }
 
