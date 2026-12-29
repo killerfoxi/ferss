@@ -10,7 +10,7 @@ use ferss_core::{
     FeedHttpClient, FeedHttpClientConfig, FeedId, FeedUrl, FolderName, ReadFilter, ReaderService,
     RefreshOutcome, RefreshStatus, SearchQuery, Store, StreamScope, UnixMillis,
 };
-use ferss_web::{WebState, hash_password};
+use ferss_web::{AuthMode, UserStoreManager, WebState, hash_password};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -39,14 +39,10 @@ async fn open_service(resolved: &ResolvedConfig) -> Result<Arc<ReaderService>> {
 
 /// Starts the HTTP server, background poller, and retention pruner until Ctrl+C or SIGTERM.
 pub async fn serve(resolved: ResolvedConfig) -> Result<()> {
-    if resolved.is_non_loopback_without_auth() {
-        tracing::warn!(
-            bind = %resolved.app.server.bind,
-            "binding to a non-loopback address without authentication enabled; run `ferss hash-password` and set `[auth] password_hash` in config.toml"
-        );
+    if let Some(warning) = resolved.non_loopback_auth_warning() {
+        tracing::warn!(bind = %resolved.app.server.bind, "{warning}");
     }
 
-    let service = open_service(&resolved).await?;
     let listener = TcpListener::bind(resolved.socket_addr())
         .await
         .wrap_err_with(|| format!("failed to bind {}", resolved.socket_addr()))?;
@@ -55,8 +51,35 @@ pub async fn serve(resolved: ResolvedConfig) -> Result<()> {
         .wrap_err("failed to determine bound socket address")?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let bg_handle = service.spawn_background_tasks(shutdown_rx.clone());
-    let state = Arc::new(WebState::new(service, resolved.web_config()));
+    let web_config = resolved.web_config();
+    let auth_mode_label = match &web_config.auth {
+        AuthMode::None => "none",
+        AuthMode::Password(_) => "password",
+        AuthMode::TrustedProxy(_) => "trusted_proxy",
+    };
+
+    let (state, bg_handle) = match &web_config.auth {
+        AuthMode::TrustedProxy(_) => {
+            let users_root = resolved.data_dir.join("users");
+            let manager = Arc::new(
+                UserStoreManager::new(
+                    users_root,
+                    resolved.poller_config(),
+                    resolved.retention_policy(),
+                )
+                .wrap_err("failed to initialize multi-user store manager")?,
+            );
+            let bg = manager.spawn_background_tasks(shutdown_rx.clone());
+            let state = Arc::new(WebState::new_multi_user(manager, web_config));
+            (state, bg)
+        }
+        AuthMode::None | AuthMode::Password(_) => {
+            let service = open_service(&resolved).await?;
+            let bg = service.spawn_background_tasks(shutdown_rx.clone());
+            let state = Arc::new(WebState::new(service, web_config));
+            (state, bg)
+        }
+    };
 
     tokio::spawn(async move {
         wait_for_termination_signal().await;
@@ -69,7 +92,7 @@ pub async fn serve(resolved: ResolvedConfig) -> Result<()> {
     tracing::info!(
         addr = %local_addr,
         data_dir = %resolved.data_dir.display(),
-        auth_enabled = resolved.app.auth.password_hash.is_some(),
+        auth_mode = auth_mode_label,
         "server started"
     );
 

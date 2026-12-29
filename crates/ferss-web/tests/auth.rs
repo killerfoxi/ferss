@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use ferss_core::{
     FeedHttpClient, FeedHttpClientConfig, PollerConfig, ReaderService, RetentionPolicy, Store,
 };
-use ferss_web::{AuthConfig, WebConfig, WebState, hash_password, router};
+use ferss_web::{AuthConfig, AuthMode, WebConfig, WebState, hash_password, router};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
@@ -38,7 +38,7 @@ async fn authed_app(password: &str) -> axum::Router {
         WebConfig {
             session_gap: Duration::from_mins(30),
             page_size: 50,
-            auth: Some(AuthConfig::new(password_hash)),
+            auth: AuthMode::Password(AuthConfig::new(password_hash)),
         },
     ));
     router(state)

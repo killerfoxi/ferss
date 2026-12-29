@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::WebState;
 use crate::auth::{
-    CSRF_HEADER_NAME, RequestAuth, clear_session_cookie_header, constant_time_eq,
+    AuthMode, CSRF_HEADER_NAME, RequestAuth, clear_session_cookie_header, constant_time_eq,
     extract_session_cookie, json_auth_error, sanitize_next_url, session_cookie_header,
     verify_password,
 };
@@ -57,10 +57,15 @@ pub async fn login_page(
     Query(query): Query<LoginQuery>,
 ) -> Response {
     let next = sanitize_next_url(query.next.as_deref());
-    if state.config().auth.is_none() || auth.csrf_token().is_some() {
-        return Redirect::to(&next).into_response();
+    match &state.config().auth {
+        AuthMode::None => Redirect::to(&next).into_response(),
+        AuthMode::Password(_) if auth.csrf_token().is_some() => Redirect::to(&next).into_response(),
+        AuthMode::Password(_) => Html(login::render(&next, None).into_string()).into_response(),
+        AuthMode::TrustedProxy(_) => json_auth_error(
+            StatusCode::NOT_FOUND,
+            "login is disabled in proxy auth mode",
+        ),
     }
-    Html(login::render(&next, None).into_string()).into_response()
 }
 
 /// Verifies credentials and issues a session cookie (`POST /login`).
@@ -69,8 +74,15 @@ pub async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let Some(auth_config) = state.config().auth.as_ref() else {
-        return Redirect::to("/").into_response();
+    let auth_config = match &state.config().auth {
+        AuthMode::Password(cfg) => cfg,
+        AuthMode::None => return Redirect::to("/").into_response(),
+        AuthMode::TrustedProxy(_) => {
+            return json_auth_error(
+                StatusCode::NOT_FOUND,
+                "login is disabled in proxy auth mode",
+            );
+        }
     };
 
     let next = sanitize_next_url(form.next.as_deref());

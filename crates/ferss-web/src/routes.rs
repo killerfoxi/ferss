@@ -8,12 +8,11 @@ pub mod pages;
 use std::str::FromStr;
 
 use ferss_core::{
-    FeedId, FolderId, ReadFilter, SortOrder, StreamEntry, StreamQuery, StreamScope, StreamViewMode,
-    UiPreferences,
+    FeedId, FolderId, ReadFilter, ReaderService, SortOrder, StreamEntry, StreamQuery, StreamScope,
+    StreamViewMode, UiPreferences,
 };
 use serde::Deserialize;
 
-use crate::WebState;
 use crate::error::WebError;
 
 /// Parsed query options controlling stream rendering and pagination.
@@ -96,12 +95,13 @@ pub struct StreamPageData {
 /// # Errors
 /// Returns [`WebError`] if querying the store fails.
 pub async fn load_stream_page(
-    state: &WebState,
+    service: &ReaderService,
+    page_size: u32,
     scope: StreamScope,
     options: NormalizedStreamOptions,
 ) -> Result<StreamPageData, WebError> {
-    let page_size = state.config().page_size.max(1);
-    let mut entries = state
+    let page_size = page_size.max(1);
+    let mut entries = service
         .store()
         .query_stream(StreamQuery {
             scope,

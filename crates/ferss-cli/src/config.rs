@@ -1,17 +1,22 @@
 //! Configuration file parsing, XDG path resolution, and layered precedence overrides.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ferss_core::{PollerConfig, RetentionPolicy};
-use ferss_web::{AuthConfig, ParsePasswordHashError, PasswordHash, WebConfig};
+use ferss_core::{ParseUsernameError, PollerConfig, RetentionPolicy, Username};
+use ferss_web::{
+    AuthConfig, AuthMode, ParsePasswordHashError, ParseProxySecretError, ParseProxyUserHeaderError,
+    PasswordHash, ProxyAuthConfig, ProxySecret, WebConfig, parse_proxy_user_header,
+};
 use serde::Deserialize;
 use thiserror::Error;
 
 const APP_DIR: &str = "ferss";
 const CONFIG_FILENAME: &str = "config.toml";
+const DEFAULT_PROXY_USER_HEADER: &str = "Remote-User";
 
 /// Top-level TOML configuration matching `SPEC.md` §7.2.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -52,8 +57,38 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthFileConfig {
-    /// Optional Argon2 PHC password hash enabling login and CSRF protection.
+    /// Optional Argon2 PHC password hash enabling single-user login and CSRF protection.
     pub password_hash: Option<PasswordHash>,
+    /// Optional reverse-proxy header authentication enabling isolated multi-user stores.
+    pub proxy: ProxyAuthFileConfig,
+}
+
+/// `[auth.proxy]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyAuthFileConfig {
+    /// Enable trusted reverse-proxy header authentication (defaults to `false`).
+    pub enabled: bool,
+    /// HTTP header carrying the authenticated username (defaults to `"Remote-User"`).
+    pub user_header: String,
+    /// Optional shared secret expected in `X-Ferss-Proxy-Secret`.
+    pub secret: Option<ProxySecret>,
+    /// Optional allowlist of usernames permitted to access `ferss`.
+    pub allowed_users: Option<Vec<Username>>,
+    /// Optional admin username authorized for `/admin`.
+    pub admin_user: Option<Username>,
+}
+
+impl Default for ProxyAuthFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user_header: DEFAULT_PROXY_USER_HEADER.to_owned(),
+            secret: None,
+            allowed_users: None,
+            admin_user: None,
+        }
+    }
 }
 
 /// `[poller]` section of `config.toml`.
@@ -139,6 +174,12 @@ pub struct EnvOverrides {
     pub config: Option<PathBuf>,
     /// `FERSS_PASSWORD_HASH`.
     pub password_hash: Option<String>,
+    /// `FERSS_PROXY_ENABLED`.
+    pub proxy_enabled: Option<String>,
+    /// `FERSS_PROXY_SECRET`.
+    pub proxy_secret: Option<String>,
+    /// `FERSS_ADMIN_USER`.
+    pub admin_user: Option<String>,
 }
 
 impl EnvOverrides {
@@ -151,6 +192,9 @@ impl EnvOverrides {
             data_dir: non_empty_env("FERSS_DATA_DIR").map(PathBuf::from),
             config: non_empty_env("FERSS_CONFIG").map(PathBuf::from),
             password_hash: non_empty_env("FERSS_PASSWORD_HASH"),
+            proxy_enabled: non_empty_env("FERSS_PROXY_ENABLED"),
+            proxy_secret: non_empty_env("FERSS_PROXY_SECRET"),
+            admin_user: non_empty_env("FERSS_ADMIN_USER"),
         }
     }
 }
@@ -160,7 +204,9 @@ impl EnvOverrides {
 pub struct ResolvedConfig {
     /// Merged configuration values.
     pub app: AppConfig,
-    /// Directory containing `ferss.db` and `fts/`.
+    /// Validated authentication mode derived from `[auth]`, `[auth.proxy]`, and env overrides.
+    pub auth_mode: AuthMode,
+    /// Directory containing `ferss.db`/`fts/` (single-user) or `users/` (multi-user proxy mode).
     pub data_dir: PathBuf,
 }
 
@@ -200,14 +246,26 @@ impl ResolvedConfig {
         WebConfig {
             session_gap: Duration::from_mins(self.app.session.new_since_gap_minutes),
             page_size: defaults.page_size,
-            auth: self.app.auth.password_hash.clone().map(AuthConfig::new),
+            auth: self.auth_mode.clone(),
         }
     }
 
-    /// Returns `true` when bound to a non-loopback address without authentication enabled.
+    /// Returns a startup warning message when bound to a non-loopback address without full
+    /// authentication protection.
     #[must_use]
-    pub const fn is_non_loopback_without_auth(&self) -> bool {
-        !self.app.server.bind.is_loopback() && self.app.auth.password_hash.is_none()
+    pub const fn non_loopback_auth_warning(&self) -> Option<&'static str> {
+        if self.app.server.bind.is_loopback() {
+            return None;
+        }
+        match &self.auth_mode {
+            AuthMode::None => Some(
+                "binding to a non-loopback address without authentication enabled; run `ferss hash-password` and set `[auth] password_hash`, or enable `[auth.proxy]` in config.toml",
+            ),
+            AuthMode::TrustedProxy(proxy) if proxy.secret.is_none() => Some(
+                "binding to a non-loopback address with `[auth.proxy]` enabled and no shared secret; set `[auth.proxy] secret` or `FERSS_PROXY_SECRET` to prevent header spoofing",
+            ),
+            AuthMode::Password(_) | AuthMode::TrustedProxy(_) => None,
+        }
     }
 }
 
@@ -259,6 +317,34 @@ pub enum LoadConfigError {
     /// `FERSS_PASSWORD_HASH` was not a valid Argon2 PHC hash.
     #[error("invalid FERSS_PASSWORD_HASH: {0}")]
     InvalidEnvPasswordHash(#[from] ParsePasswordHashError),
+    /// Both single-user password auth and reverse-proxy auth were enabled simultaneously.
+    #[error(
+        "conflicting auth modes: cannot enable both `[auth] password_hash` and `[auth.proxy] enabled = true`"
+    )]
+    ConflictingAuthModes,
+    /// `FERSS_PROXY_ENABLED` was not a recognized boolean string.
+    #[error(
+        "invalid FERSS_PROXY_ENABLED value '{value}'; expected true/false, 1/0, yes/no, or on/off"
+    )]
+    InvalidEnvProxyEnabled {
+        /// Invalid raw string.
+        value: String,
+    },
+    /// `FERSS_PROXY_SECRET` failed validation.
+    #[error("invalid FERSS_PROXY_SECRET: {0}")]
+    InvalidEnvProxySecret(#[from] ParseProxySecretError),
+    /// `FERSS_ADMIN_USER` failed username validation.
+    #[error("invalid FERSS_ADMIN_USER: {0}")]
+    InvalidEnvAdminUser(#[from] ParseUsernameError),
+    /// `auth.proxy.user_header` was not a valid HTTP header name.
+    #[error(transparent)]
+    InvalidProxyUserHeader(#[from] ParseProxyUserHeaderError),
+    /// `auth.proxy.admin_user` is absent from `auth.proxy.allowed_users`.
+    #[error("auth.proxy.admin_user '{admin}' must be included in auth.proxy.allowed_users")]
+    AdminNotInAllowedUsers {
+        /// Configured admin username.
+        admin: Username,
+    },
     /// `poller.default_interval_minutes` must be greater than zero.
     #[error("poller.default_interval_minutes must be at least 1")]
     InvalidPollerInterval,
@@ -374,6 +460,15 @@ pub fn load_config(
     if let Some(raw_hash) = env.password_hash.as_deref() {
         app.auth.password_hash = Some(raw_hash.parse::<PasswordHash>()?);
     }
+    if let Some(raw_enabled) = env.proxy_enabled.as_deref() {
+        app.auth.proxy.enabled = parse_env_bool(raw_enabled)?;
+    }
+    if let Some(raw_secret) = env.proxy_secret.as_deref() {
+        app.auth.proxy.secret = Some(raw_secret.parse::<ProxySecret>()?);
+    }
+    if let Some(raw_admin) = env.admin_user.as_deref() {
+        app.auth.proxy.admin_user = Some(Username::parse(raw_admin)?);
+    }
 
     if let Some(bind) = cli.bind {
         app.server.bind = bind;
@@ -383,6 +478,7 @@ pub fn load_config(
     }
 
     validate_app_config(&app)?;
+    let auth_mode = resolve_auth_mode(&app.auth)?;
 
     let data_dir = cli
         .data_dir
@@ -390,7 +486,52 @@ pub fn load_config(
         .or_else(|| env.data_dir.clone())
         .unwrap_or_else(|| defaults.data_dir.clone());
 
-    Ok(ResolvedConfig { app, data_dir })
+    Ok(ResolvedConfig {
+        app,
+        auth_mode,
+        data_dir,
+    })
+}
+
+fn resolve_auth_mode(auth: &AuthFileConfig) -> Result<AuthMode, LoadConfigError> {
+    if auth.proxy.enabled && auth.password_hash.is_some() {
+        return Err(LoadConfigError::ConflictingAuthModes);
+    }
+    if auth.proxy.enabled {
+        let user_header = parse_proxy_user_header(&auth.proxy.user_header)?;
+        let allowed_users = auth
+            .proxy
+            .allowed_users
+            .as_ref()
+            .map(|list| list.iter().cloned().collect::<BTreeSet<_>>());
+        if let Some(allowed) = &allowed_users
+            && let Some(admin) = &auth.proxy.admin_user
+            && !allowed.contains(admin)
+        {
+            return Err(LoadConfigError::AdminNotInAllowedUsers {
+                admin: admin.clone(),
+            });
+        }
+        return Ok(AuthMode::TrustedProxy(ProxyAuthConfig {
+            user_header,
+            secret: auth.proxy.secret.clone(),
+            allowed_users,
+            admin_user: auth.proxy.admin_user.clone(),
+        }));
+    }
+    Ok(auth.password_hash.clone().map_or(AuthMode::None, |hash| {
+        AuthMode::Password(AuthConfig::new(hash))
+    }))
+}
+
+fn parse_env_bool(raw: &str) -> Result<bool, LoadConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(LoadConfigError::InvalidEnvProxyEnabled {
+            value: raw.to_owned(),
+        }),
+    }
 }
 
 const fn validate_app_config(app: &AppConfig) -> Result<(), LoadConfigError> {
@@ -465,11 +606,11 @@ mod tests {
         assert_eq!(base.app.retention.max_read_per_feed, 500);
         assert_eq!(base.app.session.new_since_gap_minutes, 30);
         assert_eq!(base.data_dir, defaults.data_dir);
-        assert!(!base.is_non_loopback_without_auth());
+        assert!(base.non_loopback_auth_warning().is_none());
 
         let mut exposed = base;
         exposed.app.server.bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        assert!(exposed.is_non_loopback_without_auth());
+        assert!(exposed.non_loopback_auth_warning().is_some());
 
         // Write config.toml overriding defaults.
         let config_path = tmp.path().join("config.toml");
@@ -518,7 +659,7 @@ new_since_gap_minutes = 15
         assert_eq!(from_file.app.poller.default_interval_minutes, 45);
         assert_eq!(from_file.app.retention.max_read_age_days, 30);
         assert_eq!(from_file.app.session.new_since_gap_minutes, 15);
-        assert!(!from_file.is_non_loopback_without_auth());
+        assert!(from_file.non_loopback_auth_warning().is_none());
 
         // Env overrides config.toml.
         let Ok(env_hash) = hash_password("env-secret") else {
@@ -530,6 +671,7 @@ new_since_gap_minutes = 15
             data_dir: Some(tmp.path().join("env-data")),
             config: Some(config_path),
             password_hash: Some(env_hash.to_string()),
+            ..EnvOverrides::default()
         };
         let Ok(from_env) = load_config(&CliOverrides::default(), &env, &defaults) else {
             panic!("env overrides should load");
@@ -553,6 +695,121 @@ new_since_gap_minutes = 15
         assert_eq!(from_cli.app.server.port, 7777);
         assert_eq!(from_cli.data_dir, tmp.path().join("cli-data"));
         assert_eq!(from_cli.app.auth.password_hash.as_ref(), Some(&env_hash));
+    }
+
+    #[test]
+    fn proxy_auth_toml_env_and_validation() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let config_path = tmp.path().join("proxy.toml");
+        let toml_body = r#"
+[server]
+bind = "0.0.0.0"
+port = 8080
+
+[auth.proxy]
+enabled = true
+user_header = "X-Forwarded-User"
+allowed_users = ["alice", "bob"]
+admin_user = "alice"
+"#;
+        if let Err(err) = std::fs::write(&config_path, toml_body) {
+            panic!("write proxy.toml failed: {err}");
+        }
+        let defaults = XdgPaths {
+            config_file: config_path,
+            data_dir: tmp.path().join("data"),
+        };
+
+        // Without secret on non-loopback, warning is emitted.
+        let Ok(no_secret) = load_config(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &defaults,
+        ) else {
+            panic!("proxy config without secret should load");
+        };
+        assert!(no_secret.non_loopback_auth_warning().is_some());
+        let AuthMode::TrustedProxy(ref proxy) = no_secret.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        assert_eq!(proxy.user_header.as_str(), "x-forwarded-user");
+        assert!(proxy.secret.is_none());
+        assert_eq!(
+            proxy.admin_user.as_ref().map(Username::as_str),
+            Some("alice")
+        );
+        assert!(
+            proxy
+                .allowed_users
+                .as_ref()
+                .is_some_and(|set| set.len() == 2)
+        );
+
+        // Providing secret via env suppresses the non-loopback warning.
+        let env = EnvOverrides {
+            proxy_secret: Some("super-secret-token".to_owned()),
+            admin_user: Some("bob".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let Ok(with_secret) = load_config(&CliOverrides::default(), &env, &defaults) else {
+            panic!("proxy config with env secret should load");
+        };
+        assert!(with_secret.non_loopback_auth_warning().is_none());
+        if let AuthMode::TrustedProxy(proxy_cfg) = with_secret.auth_mode {
+            assert!(
+                proxy_cfg
+                    .secret
+                    .as_ref()
+                    .is_some_and(|s| s.matches("super-secret-token"))
+            );
+            assert_eq!(
+                proxy_cfg.admin_user.as_ref().map(Username::as_str),
+                Some("bob")
+            );
+        } else {
+            panic!("expected AuthMode::TrustedProxy");
+        }
+
+        // Setting FERSS_PASSWORD_HASH alongside proxy.enabled fails with ConflictingAuthModes.
+        let Ok(hash) = hash_password("conflict") else {
+            panic!("hash should succeed");
+        };
+        let conflict_env = EnvOverrides {
+            password_hash: Some(hash.to_string()),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &conflict_env, &defaults),
+            Err(LoadConfigError::ConflictingAuthModes)
+        ));
+
+        // Admin user outside allowed_users fails cleanly.
+        let bad_admin_env = EnvOverrides {
+            admin_user: Some("charlie".to_owned()),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &bad_admin_env, &defaults),
+            Err(LoadConfigError::AdminNotInAllowedUsers { .. })
+        ));
+
+        // Env can enable proxy mode even without config.toml.
+        let empty_defaults = XdgPaths {
+            config_file: tmp.path().join("absent.toml"),
+            data_dir: tmp.path().join("data2"),
+        };
+        let enable_env = EnvOverrides {
+            proxy_enabled: Some("true".to_owned()),
+            proxy_secret: Some("env-proxy-secret".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let Ok(from_env_only) = load_config(&CliOverrides::default(), &enable_env, &empty_defaults)
+        else {
+            panic!("env-only proxy config should load");
+        };
+        assert!(matches!(from_env_only.auth_mode, AuthMode::TrustedProxy(_)));
     }
 
     #[test]

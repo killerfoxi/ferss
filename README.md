@@ -69,7 +69,7 @@ In `ferss add`, use `--full-text` to extract full article bodies on future polls
 
 By default, `ferss` reads its configuration from `$XDG_CONFIG_HOME/ferss/config.toml` (falling back to `~/.config/ferss/config.toml`) and stores `ferss.db` and the `fts/` search index in `$XDG_DATA_HOME/ferss` (falling back to `~/.local/share/ferss`). If the default config file does not exist, `ferss` uses built-in defaults. If you pass an explicit `--config` or `FERSS_CONFIG` path that does not exist, startup fails.
 
-Settings resolve in strict precedence order: CLI flags override `FERSS_*` environment variables, which override `config.toml`, which override built-in defaults. The supported environment variables are `FERSS_BIND`, `FERSS_PORT`, `FERSS_DATA_DIR`, `FERSS_CONFIG`, and `FERSS_PASSWORD_HASH`.
+Settings resolve in strict precedence order: CLI flags override `FERSS_*` environment variables, which override `config.toml`, which override built-in defaults. The supported environment variables are `FERSS_BIND`, `FERSS_PORT`, `FERSS_DATA_DIR`, `FERSS_CONFIG`, `FERSS_PASSWORD_HASH`, `FERSS_PROXY_ENABLED`, `FERSS_PROXY_SECRET`, and `FERSS_ADMIN_USER`.
 
 The example below lists every supported `config.toml` section and its default value. Unknown keys are rejected, and all three `[poller]` values must be at least `1`.
 
@@ -81,6 +81,14 @@ port = 8080
 [auth]
 # Optional; set an Argon2id PHC hash before binding to LAN or Tailscale
 # password_hash = "$argon2id$..."
+
+# Optional; enable reverse-proxy header auth for isolated multi-user stores
+[auth.proxy]
+enabled = false
+user_header = "Remote-User"
+# secret = "shared-random-secret"
+# allowed_users = ["alice", "bob"]
+# admin_user = "alice"
 
 [poller]
 default_interval_minutes = 30
@@ -95,7 +103,42 @@ max_read_per_feed = 500
 new_since_gap_minutes = 30
 ```
 
-By default, `server.bind` is loopback (`127.0.0.1`) with no password hash, so `ferss` runs without a login prompt. Before you expose `ferss` over Tailscale or a local network, generate a hash with `ferss hash-password` and set `[auth] password_hash` in `config.toml` (or export `FERSS_PASSWORD_HASH`). With authentication active, all routes except `/login` and static assets require an `HttpOnly`, `SameSite=Lax` session cookie, and state-changing requests validate a CSRF token. If you bind to a non-loopback address without a password hash, `ferss` logs a startup warning.
+By default, `server.bind` is loopback (`127.0.0.1`) with no authentication, so `ferss` runs without a login prompt. Before you expose `ferss` over Tailscale or a local network, enable either built-in single-user password login or trusted reverse-proxy authentication. You cannot enable both modes at the same time.
+
+For single-user password login, generate a hash with `ferss hash-password` and set `[auth] password_hash` in `config.toml` (or export `FERSS_PASSWORD_HASH`). With password login active, all routes except `/login` and static assets require an `HttpOnly`, `SameSite=Lax` session cookie, and state-changing requests validate a CSRF token.
+
+For multi-user hosting behind Caddy, set `[auth.proxy] enabled = true` (or `FERSS_PROXY_ENABLED=true`). `ferss` reads the authenticated username from `user_header` (default `Remote-User`), rejects invalid usernames, and stores each user in a separate database and search index under `<data-dir>/users/<username>/`. Set `secret` (or `FERSS_PROXY_SECRET`) so `ferss` verifies `X-Ferss-Proxy-Secret` and blocks spoofed direct requests. Use `allowed_users` to restrict access to named accounts, and set `admin_user` (or `FERSS_ADMIN_USER`) to mark the administrator account; if `allowed_users` is set, it must include `admin_user`. If you bind to a non-loopback address without authentication, or with `[auth.proxy]` enabled and no shared secret, `ferss` logs a startup warning.
+
+The Caddyfile example below uses `basic_auth` and forwards the authenticated user with a shared secret:
+
+```caddyfile
+rss.example.com {
+    basic_auth {
+        alice $2a$14$...
+        bob $2a$14$...
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Remote-User {http.auth.user.id}
+        header_up X-Ferss-Proxy-Secret {$FERSS_PROXY_SECRET}
+    }
+}
+```
+
+If you use an external identity provider such as Authelia, use `forward_auth` and copy its user header to `Remote-User`:
+
+```caddyfile
+rss.example.com {
+    forward_auth 127.0.0.1:9091 {
+        uri /api/authz/forward-auth
+        copy_headers Remote-User
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Ferss-Proxy-Secret {$FERSS_PROXY_SECRET}
+    }
+}
+```
 
 ## Keyboard Shortcuts
 
@@ -125,7 +168,7 @@ Shortcuts suspend automatically while focus is inside an input, textarea, or sel
 
 ## Architecture
 
-The workspace splits into three crates with clear boundaries so the core stays reusable outside the desktop web server. [`crates/ferss-core`](crates/ferss-core) owns domain newtypes, the `turso` database and migrations, the `tantivy` full-text index, URL-to-feed discovery, HTTP fetching and feed parsing, HTML sanitization and Readability extraction, the background poller and retention pruner, and application services that emit `sync_events`. [`crates/ferss-web`](crates/ferss-web) provides the `axum` router, `maud` HTML templates, optional Argon2id authentication and CSRF checks, and embedded CSS, SVG, and vanilla JS assets. [`crates/ferss-cli`](crates/ferss-cli) is a thin binary layer that parses CLI arguments, resolves XDG paths and layered configuration, and runs the server or one-shot commands.
+The workspace splits into three crates with clear boundaries so the core stays reusable outside the desktop web server. [`crates/ferss-core`](crates/ferss-core) owns domain newtypes, the `turso` database and migrations, the `tantivy` full-text index, URL-to-feed discovery, HTTP fetching and feed parsing, HTML sanitization and Readability extraction, the background poller and retention pruner, and application services that emit `sync_events`. [`crates/ferss-web`](crates/ferss-web) provides the `axum` router, `maud` HTML templates, optional Argon2id or reverse-proxy authentication and CSRF checks, and embedded CSS, SVG, and vanilla JS assets. [`crates/ferss-cli`](crates/ferss-cli) is a thin binary layer that parses CLI arguments, resolves XDG paths and layered configuration, and runs the server or one-shot commands.
 
 See [`SPEC.md`](SPEC.md) for the full design specification, database schema, and the v2 roadmap for desktop-to-Android sync and Android packaging.
 

@@ -4,6 +4,7 @@ pub mod auth;
 mod error;
 mod routes;
 mod templates;
+pub mod users;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,26 +12,29 @@ use std::time::Duration;
 use axum::Router;
 use axum::middleware;
 use axum::routing::{delete, get, patch, post};
-use ferss_core::{ReaderService, Store};
+use ferss_core::{ReaderService, Username};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 pub use auth::{
-    AuthConfig, HashPasswordError, ParsePasswordHashError, PasswordHash, RequestAuth,
-    hash_password, verify_password,
+    AuthConfig, AuthMode, AuthenticatedUser, DEFAULT_PROXY_USER_HEADER, HashPasswordError,
+    PROXY_SECRET_HEADER_NAME, ParsePasswordHashError, ParseProxySecretError,
+    ParseProxyUserHeaderError, PasswordHash, ProxyAuthConfig, ProxySecret, RequestAuth,
+    hash_password, parse_proxy_user_header, verify_password,
 };
 pub use error::{ApiError, PageError, WebError};
+pub use users::{ListUsersError, OpenUserStoreError, UserStoreManager};
 
-/// Configuration controlling web UI session semantics, stream pagination, and optional auth.
+/// Configuration controlling web UI session semantics, stream pagination, and authentication mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebConfig {
     /// Inactivity gap after which `last_visit_at` advances for "New since last visit" markers.
     pub session_gap: Duration,
     /// Number of entries returned per stream page.
     pub page_size: u32,
-    /// Optional single-user authentication configuration (`None` disables auth for localhost use).
-    pub auth: Option<AuthConfig>,
+    /// Active authentication mode (`None`, single-user `Password`, or `TrustedProxy`).
+    pub auth: AuthMode,
 }
 
 impl Default for WebConfig {
@@ -38,46 +42,79 @@ impl Default for WebConfig {
         Self {
             session_gap: Duration::from_mins(30),
             page_size: 50,
-            auth: None,
+            auth: AuthMode::None,
         }
     }
+}
+
+#[derive(Debug)]
+enum ServiceRegistry {
+    Single(Arc<ReaderService>),
+    MultiUser(Arc<UserStoreManager>),
 }
 
 /// Shared application state injected into all Axum handlers.
 #[derive(Debug)]
 pub struct WebState {
-    service: Arc<ReaderService>,
+    registry: ServiceRegistry,
     config: WebConfig,
     sessions: auth::SessionStore,
 }
 
 impl WebState {
-    /// Constructs a new [`WebState`] from a shared [`ReaderService`] and [`WebConfig`].
+    /// Constructs a new single-store [`WebState`] from a shared [`ReaderService`] and [`WebConfig`].
     #[must_use]
     pub fn new(service: Arc<ReaderService>, config: WebConfig) -> Self {
         Self {
-            service,
+            registry: ServiceRegistry::Single(service),
             config,
             sessions: auth::SessionStore::new(),
         }
     }
 
-    /// Returns a borrowed handle to the [`ReaderService`].
+    /// Constructs a multi-user [`WebState`] backed by a [`UserStoreManager`].
     #[must_use]
-    pub fn service(&self) -> &ReaderService {
-        &self.service
+    pub fn new_multi_user(manager: Arc<UserStoreManager>, config: WebConfig) -> Self {
+        Self {
+            registry: ServiceRegistry::MultiUser(manager),
+            config,
+            sessions: auth::SessionStore::new(),
+        }
     }
 
-    /// Returns the shared `Arc<ReaderService>` needed by concurrent batch refreshes.
+    /// Returns the single-user [`ReaderService`] handle when operating in single-store mode.
     #[must_use]
-    pub const fn service_arc(&self) -> &Arc<ReaderService> {
-        &self.service
+    pub const fn single_service(&self) -> Option<&Arc<ReaderService>> {
+        match &self.registry {
+            ServiceRegistry::Single(service) => Some(service),
+            ServiceRegistry::MultiUser(_) => None,
+        }
     }
 
-    /// Returns a borrowed handle to the underlying [`Store`].
+    /// Returns the [`UserStoreManager`] when operating in multi-user proxy mode.
     #[must_use]
-    pub fn store(&self) -> &Store {
-        self.service.store()
+    pub const fn user_manager(&self) -> Option<&Arc<UserStoreManager>> {
+        match &self.registry {
+            ServiceRegistry::Single(_) => None,
+            ServiceRegistry::MultiUser(manager) => Some(manager),
+        }
+    }
+
+    /// Resolves the [`ReaderService`] for `username`.
+    ///
+    /// In single-store mode this returns the shared service; in multi-user mode it lazily opens
+    /// the user's isolated store.
+    ///
+    /// # Errors
+    /// Returns [`OpenUserStoreError`] if opening the user's local store fails.
+    pub async fn service_for_user(
+        &self,
+        username: &Username,
+    ) -> Result<Arc<ReaderService>, OpenUserStoreError> {
+        match &self.registry {
+            ServiceRegistry::Single(service) => Ok(Arc::clone(service)),
+            ServiceRegistry::MultiUser(manager) => manager.service_for_user(username).await,
+        }
     }
 
     /// Returns the active [`WebConfig`].
@@ -86,7 +123,7 @@ impl WebState {
         &self.config
     }
 
-    /// Returns the in-memory session store used when authentication is enabled.
+    /// Returns the in-memory session store used when password authentication is enabled.
     #[must_use]
     pub const fn sessions(&self) -> &auth::SessionStore {
         &self.sessions

@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use ferss_core::{
     EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
-    RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UiPreferences, UnixMillis,
+    ReaderService, RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UiPreferences,
+    UnixMillis,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -47,11 +48,10 @@ pub struct DiscoverResponse {
 /// # Errors
 /// Returns [`ApiError`] if the URL is invalid, unreachable, or exposes no feeds.
 pub async fn discover(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<DiscoverRequest>,
 ) -> Result<Json<DiscoverResponse>, ApiError> {
-    let candidates = state
-        .service()
+    let candidates = service
         .discover_feeds(&body.url)
         .await?
         .into_iter()
@@ -160,15 +160,14 @@ pub struct SubscribeFeedResponse {
 /// # Errors
 /// Returns [`ApiError`] if the URL/folder ID is invalid, already subscribed, or persistence fails.
 pub async fn subscribe_feed(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<SubscribeFeedRequest>,
 ) -> Result<(StatusCode, Json<SubscribeFeedResponse>), ApiError> {
     let url = FeedUrl::parse_user_input(&body.url)?;
     let custom_title = parse_optional_feed_title(body.custom_title.as_deref())?;
     let folder_id = parse_optional_folder_id(body.folder_id.as_deref())?;
 
-    let outcome = state
-        .service()
+    let outcome = service
         .subscribe(url, custom_title, folder_id, body.fetch_full_text)
         .await?;
     let entries_added = match &outcome.refresh.status {
@@ -226,12 +225,12 @@ pub struct FeedResponse {
 /// # Errors
 /// Returns [`ApiError`] if IDs are invalid, the feed/folder is missing, or persistence fails.
 pub async fn update_feed(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
     Json(body): Json<UpdateFeedRequest>,
 ) -> Result<Json<FeedResponse>, ApiError> {
     let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
-    let existing = state
+    let existing = service
         .store()
         .feed(feed_id)
         .await?
@@ -249,7 +248,7 @@ pub async fn update_feed(
     };
     let fetch_full_text = body.fetch_full_text.unwrap_or(existing.fetch_full_text);
 
-    let feed = state
+    let feed = service
         .store()
         .update_feed(
             feed_id,
@@ -261,7 +260,7 @@ pub async fn update_feed(
             UnixMillis::now(),
         )
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(FeedResponse { feed, counts }))
 }
 
@@ -281,15 +280,15 @@ pub struct DeletedResponse {
 /// # Errors
 /// Returns [`ApiError`] if `id` is invalid, the feed is missing, or persistence fails.
 pub async fn delete_feed(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<DeletedResponse>, ApiError> {
     let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
-    state
+    service
         .store()
         .unsubscribe_feed(feed_id, UnixMillis::now())
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(DeletedResponse {
         deleted: true,
         id: feed_id.to_string(),
@@ -311,12 +310,12 @@ pub struct RefreshFeedResponse {
 /// # Errors
 /// Returns [`ApiError`] if `id` is invalid, the feed is missing, or persistence fails.
 pub async fn refresh_feed(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<RefreshFeedResponse>, ApiError> {
     let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
-    let outcome = state.service().refresh_feed(feed_id).await?;
-    let counts = state.store().sidebar_summary().await?;
+    let outcome = service.refresh_feed(feed_id).await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(RefreshFeedResponse {
         outcome: RefreshOutcomeDto::from(outcome),
         counts,
@@ -337,16 +336,15 @@ pub struct RefreshAllResponse {
 /// # Errors
 /// Returns [`ApiError`] if listing feeds or persisting poll outcomes fails.
 pub async fn refresh_all(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
 ) -> Result<Json<RefreshAllResponse>, ApiError> {
-    let outcomes = state
-        .service_arc()
+    let outcomes = service
         .refresh_all_feeds()
         .await?
         .into_iter()
         .map(RefreshOutcomeDto::from)
         .collect();
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(RefreshAllResponse { outcomes, counts }))
 }
 
@@ -369,11 +367,14 @@ pub struct FolderResponse {
 /// # Errors
 /// Returns [`ApiError`] if the name is invalid, already exists, or persistence fails.
 pub async fn create_folder(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<FolderNameRequest>,
 ) -> Result<(StatusCode, Json<FolderResponse>), ApiError> {
     let name = FolderName::parse(&body.name)?;
-    let folder = state.store().create_folder(name, UnixMillis::now()).await?;
+    let folder = service
+        .store()
+        .create_folder(name, UnixMillis::now())
+        .await?;
     Ok((StatusCode::CREATED, Json(FolderResponse { folder })))
 }
 
@@ -382,17 +383,17 @@ pub async fn create_folder(
 /// # Errors
 /// Returns [`ApiError`] if the ID/name is invalid, missing, duplicates another folder, or fails.
 pub async fn rename_folder(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
     Json(body): Json<FolderNameRequest>,
 ) -> Result<Json<FolderResponse>, ApiError> {
     let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
     let name = FolderName::parse(&body.name)?;
-    state
+    service
         .store()
         .rename_folder(folder_id, name, UnixMillis::now())
         .await?;
-    let folder = state
+    let folder = service
         .store()
         .folder(folder_id)
         .await?
@@ -405,15 +406,15 @@ pub async fn rename_folder(
 /// # Errors
 /// Returns [`ApiError`] if `id` is invalid, the folder is missing, or persistence fails.
 pub async fn delete_folder(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<DeletedResponse>, ApiError> {
     let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
-    state
+    service
         .store()
         .delete_folder(folder_id, UnixMillis::now())
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(DeletedResponse {
         deleted: true,
         id: folder_id.to_string(),
@@ -440,7 +441,7 @@ pub struct ReorderFoldersResponse {
 /// # Errors
 /// Returns [`ApiError`] if any ID is invalid, duplicated, missing, or persistence fails.
 pub async fn reorder_folders(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<ReorderFoldersRequest>,
 ) -> Result<Json<ReorderFoldersResponse>, ApiError> {
     let folder_ids = body
@@ -449,11 +450,11 @@ pub async fn reorder_folders(
         .map(|raw| raw.parse::<FolderId>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(WebError::from)?;
-    state
+    service
         .store()
         .reorder_folders(&folder_ids, UnixMillis::now())
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(ReorderFoldersResponse { counts }))
 }
 
@@ -482,15 +483,15 @@ pub struct SetEntriesReadResponse {
 /// # Errors
 /// Returns [`ApiError`] if updating entries or recomputing counts fails.
 pub async fn set_entries_read(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<SetEntriesReadRequest>,
 ) -> Result<Json<SetEntriesReadResponse>, ApiError> {
     let updated = body.entry_ids.len();
-    state
+    service
         .store()
         .set_entries_read(&body.entry_ids, body.is_read, UnixMillis::now())
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(SetEntriesReadResponse {
         updated,
         is_read: body.is_read,
@@ -521,16 +522,16 @@ pub struct MarkAllReadResponse {
 /// # Errors
 /// Returns [`ApiError`] if the scope is malformed or database persistence fails.
 pub async fn mark_all_read(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<MarkAllReadRequest>,
 ) -> Result<Json<MarkAllReadResponse>, ApiError> {
     let scope = parse_scope_spec(&body.scope)?;
     let fetched_at_lte = UnixMillis::from_millis(body.fetched_at_lte);
-    let affected_entry_ids = state
+    let affected_entry_ids = service
         .store()
         .mark_all_read(scope, fetched_at_lte, UnixMillis::now())
         .await?;
-    let counts = state.store().sidebar_summary().await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(MarkAllReadResponse {
         affected_entry_ids,
         counts,
@@ -553,11 +554,11 @@ pub struct FullTextResponse {
 /// # Errors
 /// Returns [`ApiError`] if the entry is missing, has no URL, or upstream extraction fails.
 pub async fn fetch_full_text(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<FullTextResponse>, ApiError> {
     let entry_id: EntryId = raw_id.parse().map_err(WebError::from)?;
-    let entry = state.service().fetch_entry_full_text(entry_id).await?;
+    let entry = service.fetch_entry_full_text(entry_id).await?;
     let full_text_html = entry
         .full_text_html
         .as_ref()
@@ -606,13 +607,14 @@ pub struct StreamEntriesResponse {
 /// Returns [`ApiError`] if the scope is malformed or querying entries fails.
 pub async fn stream_entries(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Query(params): Query<StreamEntriesParams>,
 ) -> Result<Json<StreamEntriesResponse>, ApiError> {
     let scope = params
         .scope
         .as_deref()
         .map_or(Ok(StreamScope::All), parse_scope_spec)?;
-    let defaults = state.store().ui_preferences().await?;
+    let defaults = service.store().ui_preferences().await?;
     let options = NormalizedStreamOptions::from_raw_with_defaults(
         params.view.as_deref(),
         params.filter.as_deref(),
@@ -620,7 +622,7 @@ pub async fn stream_entries(
         params.offset,
         defaults,
     );
-    let page = load_stream_page(&state, scope, options).await?;
+    let page = load_stream_page(&service, state.config().page_size, scope, options).await?;
     let count = page.entries.len();
     let html = stream::render_entries_fragment(&page.entries, options.view, UnixMillis::now())
         .into_string();
@@ -646,10 +648,10 @@ pub struct ClearNewResponse {
 /// # Errors
 /// Returns [`ApiError`] if updating the session watermark or recomputing counts fails.
 pub async fn clear_new(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
 ) -> Result<Json<ClearNewResponse>, ApiError> {
-    state.store().clear_new_markers(UnixMillis::now()).await?;
-    let counts = state.store().sidebar_summary().await?;
+    service.store().clear_new_markers(UnixMillis::now()).await?;
+    let counts = service.store().sidebar_summary().await?;
     Ok(Json(ClearNewResponse {
         cleared: true,
         counts,
@@ -660,8 +662,10 @@ pub async fn clear_new(
 ///
 /// # Errors
 /// Returns [`ApiError`] if reading preferences from the store fails.
-pub async fn settings(State(state): State<Arc<WebState>>) -> Result<Json<UiPreferences>, ApiError> {
-    Ok(Json(state.store().ui_preferences().await?))
+pub async fn settings(
+    Extension(service): Extension<Arc<ReaderService>>,
+) -> Result<Json<UiPreferences>, ApiError> {
+    Ok(Json(service.store().ui_preferences().await?))
 }
 
 /// Saves persisted UI reading preferences (`POST /api/settings`).
@@ -669,10 +673,10 @@ pub async fn settings(State(state): State<Arc<WebState>>) -> Result<Json<UiPrefe
 /// # Errors
 /// Returns [`ApiError`] if persisting preferences fails.
 pub async fn update_settings(
-    State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Json(body): Json<UiPreferences>,
 ) -> Result<Json<UiPreferences>, ApiError> {
-    Ok(Json(state.store().save_ui_preferences(body).await?))
+    Ok(Json(service.store().save_ui_preferences(body).await?))
 }
 
 fn parse_optional_feed_title(raw: Option<&str>) -> Result<Option<FeedTitle>, WebError> {

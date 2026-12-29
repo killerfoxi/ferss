@@ -9,7 +9,7 @@ use ferss_core::{
     FeedHttpClient, FeedHttpClientConfig, PollerConfig, ReaderService, RetentionPolicy, Store,
     UnixMillis,
 };
-use ferss_web::{WebConfig, WebState, router};
+use ferss_web::{AuthMode, WebConfig, WebState, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -101,7 +101,7 @@ async fn test_state(page_size: u32) -> Arc<WebState> {
         WebConfig {
             session_gap: Duration::from_mins(30),
             page_size,
-            auth: None,
+            auth: AuthMode::None,
         },
     ))
 }
@@ -548,7 +548,10 @@ async fn assert_full_text_and_search(app: &axum::Router, newest_id: ferss_core::
 }
 
 async fn assert_full_text_search_and_read_ops(app: &axum::Router, state: &WebState, feed_id: &str) {
-    let entries = state
+    let Some(service) = state.single_service() else {
+        panic!("test state should have single service");
+    };
+    let entries = service
         .store()
         .query_stream(ferss_core::StreamQuery {
             scope: ferss_core::StreamScope::All,
@@ -880,7 +883,10 @@ async fn batched_read_sync_and_mark_all_read_undo_round_trip() {
         .unwrap_or("")
         .to_owned();
 
-    let Ok(entries) = state
+    let Some(service) = state.single_service() else {
+        panic!("test state should have single service");
+    };
+    let Ok(entries) = service
         .store()
         .query_stream(ferss_core::StreamQuery {
             scope: ferss_core::StreamScope::All,
@@ -1067,7 +1073,10 @@ async fn settings_api_persists_defaults_and_explicit_query_params_override() {
         .unwrap_or("")
         .to_owned();
 
-    let Ok(entries) = state
+    let Some(service) = state.single_service() else {
+        panic!("test state should have single service");
+    };
+    let Ok(entries) = service
         .store()
         .query_stream(ferss_core::StreamQuery {
             scope: ferss_core::StreamScope::All,

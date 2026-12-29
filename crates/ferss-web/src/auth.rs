@@ -1,6 +1,6 @@
-//! Optional single-user authentication, Argon2id password hashing, sessions, and CSRF protection.
+//! Authentication modes (single-user password or trusted reverse proxy), sessions, and CSRF protection.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -11,20 +11,26 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2};
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::header::{AsHeaderName, InvalidHeaderName};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use ferss_core::Username;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::WebState;
-use crate::templates::percent_encode_query;
+use crate::templates::{layout, percent_encode_query};
 
 /// HTTP cookie name storing the opaque session token.
 pub const SESSION_COOKIE_NAME: &str = "ferss_session";
 /// HTTP header carrying the per-session CSRF token on state-changing requests.
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
+/// HTTP header carrying the optional shared secret sent by a trusted reverse proxy.
+pub const PROXY_SECRET_HEADER_NAME: &str = "x-ferss-proxy-secret";
+/// Default HTTP header carrying the proxy-authenticated username.
+pub const DEFAULT_PROXY_USER_HEADER: &str = "remote-user";
 /// Session lifetime in seconds (30 days).
 pub const SESSION_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -32,6 +38,124 @@ const TOKEN_BYTES: usize = 32;
 const SESSION_TTL: Duration = Duration::from_secs(SESSION_MAX_AGE_SECS);
 const CLEAR_SESSION_COOKIE_VALUE: &str =
     "ferss_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
+
+/// Error returned when parsing a [`ProxySecret`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ParseProxySecretError {
+    /// Secret was empty.
+    #[error("proxy secret cannot be empty")]
+    Empty,
+    /// Secret contained whitespace, control characters, or non-ASCII bytes.
+    #[error("proxy secret must contain only printable non-whitespace ASCII characters")]
+    InvalidChar,
+}
+
+/// Validated witness type holding a shared secret expected in `X-Ferss-Proxy-Secret`.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ProxySecret(String);
+
+impl fmt::Debug for ProxySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxySecret([redacted])")
+    }
+}
+
+impl ProxySecret {
+    /// Parses a non-empty printable ASCII-graphic proxy shared secret.
+    ///
+    /// # Errors
+    /// Returns [`ParseProxySecretError`] if `raw` is empty or contains whitespace, control
+    /// characters, or non-ASCII bytes.
+    pub fn parse(raw: &str) -> Result<Self, ParseProxySecretError> {
+        if raw.is_empty() {
+            return Err(ParseProxySecretError::Empty);
+        }
+        if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ParseProxySecretError::InvalidChar);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Compares `candidate` against this secret in constant time.
+    #[must_use]
+    pub fn matches(&self, candidate: &str) -> bool {
+        constant_time_eq(&self.0, candidate)
+    }
+}
+
+impl FromStr for ProxySecret {
+    type Err = ParseProxySecretError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for ProxySecret {
+    type Error = ParseProxySecretError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+/// Error returned when parsing a trusted reverse-proxy user header name.
+#[derive(Debug, Error)]
+#[error("invalid proxy user header name '{value}'")]
+pub struct ParseProxyUserHeaderError {
+    /// Invalid header name supplied.
+    pub value: String,
+    /// Underlying HTTP header validation error.
+    #[source]
+    pub source: InvalidHeaderName,
+}
+
+/// Parses and validates an HTTP header name used to carry the proxy-authenticated username.
+///
+/// # Errors
+/// Returns [`ParseProxyUserHeaderError`] if `raw` is not a valid HTTP header name.
+pub fn parse_proxy_user_header(raw: &str) -> Result<HeaderName, ParseProxyUserHeaderError> {
+    let trimmed = raw.trim();
+    HeaderName::from_str(trimmed).map_err(|source| ParseProxyUserHeaderError {
+        value: trimmed.to_owned(),
+        source,
+    })
+}
+
+/// Configuration for reverse-proxy header authentication (e.g., Caddy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAuthConfig {
+    /// HTTP header carrying the authenticated username (e.g., `remote-user`).
+    pub user_header: HeaderName,
+    /// Optional shared secret expected in `X-Ferss-Proxy-Secret`.
+    pub secret: Option<ProxySecret>,
+    /// Optional allowlist of usernames permitted to access `ferss`.
+    pub allowed_users: Option<BTreeSet<Username>>,
+    /// Optional admin username authorized for the `/admin` dashboard.
+    pub admin_user: Option<Username>,
+}
+
+/// Authentication strategy controlling access and store routing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AuthMode {
+    /// No authentication; single local store.
+    #[default]
+    None,
+    /// Built-in single-user Argon2id password login with session cookies and CSRF tokens.
+    Password(AuthConfig),
+    /// Reverse-proxy header authentication (e.g., Caddy) with isolated per-user stores.
+    TrustedProxy(ProxyAuthConfig),
+}
+
+/// Authenticated user identity attached in [`AuthMode::TrustedProxy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedUser {
+    /// Normalized authenticated username.
+    pub username: Username,
+    /// Whether this user is authorized as the instance administrator.
+    pub is_admin: bool,
+}
 
 /// Error returned when parsing a stored Argon2 PHC [`PasswordHash`].
 #[derive(Debug, Error)]
@@ -164,35 +288,72 @@ impl AuthConfig {
 #[derive(Clone, Default)]
 pub struct RequestAuth {
     csrf_token: Option<String>,
+    user: Option<AuthenticatedUser>,
 }
 
 impl fmt::Debug for RequestAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestAuth")
-            .field("authenticated", &self.csrf_token.is_some())
+            .field(
+                "authenticated",
+                &(self.csrf_token.is_some() || self.user.is_some()),
+            )
+            .field("username", &self.user.as_ref().map(|u| u.username.as_str()))
+            .field("is_admin", &self.user.as_ref().is_some_and(|u| u.is_admin))
             .finish()
     }
 }
 
 impl RequestAuth {
-    /// Constructs an authenticated request context carrying the session's CSRF token.
+    /// Constructs an authenticated request context carrying a password-session CSRF token.
     #[must_use]
-    pub const fn authenticated(csrf_token: String) -> Self {
+    pub const fn with_csrf(csrf_token: String) -> Self {
         Self {
             csrf_token: Some(csrf_token),
+            user: None,
+        }
+    }
+
+    /// Constructs an authenticated request context for a trusted reverse-proxy user.
+    #[must_use]
+    pub const fn with_proxy_user(user: AuthenticatedUser) -> Self {
+        Self {
+            csrf_token: None,
+            user: Some(user),
         }
     }
 
     /// Constructs an unauthenticated request context (used when auth is disabled or on public routes).
     #[must_use]
-    pub const fn anonymous() -> Self {
-        Self { csrf_token: None }
+    pub const fn unauthenticated() -> Self {
+        Self {
+            csrf_token: None,
+            user: None,
+        }
     }
 
-    /// Returns the active session's CSRF token when authenticated.
+    /// Returns the active session's CSRF token when password auth is active.
     #[must_use]
     pub fn csrf_token(&self) -> Option<&str> {
         self.csrf_token.as_deref()
+    }
+
+    /// Returns the authenticated reverse-proxy user when trusted-proxy auth is active.
+    #[must_use]
+    pub const fn user(&self) -> Option<&AuthenticatedUser> {
+        self.user.as_ref()
+    }
+
+    /// Returns the authenticated username when trusted-proxy auth is active.
+    #[must_use]
+    pub fn username(&self) -> Option<&Username> {
+        self.user.as_ref().map(|u| &u.username)
+    }
+
+    /// Returns `true` when the request belongs to the configured administrator.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        self.user.as_ref().is_some_and(|u| u.is_admin)
     }
 }
 
@@ -394,31 +555,52 @@ pub fn json_auth_error(status: StatusCode, message: &'static str) -> Response {
     (status, Json(AuthErrorBody { error: message })).into_response()
 }
 
-/// Axum middleware enforcing optional session authentication and CSRF checks.
+/// Axum middleware enforcing the active [`AuthMode`] and attaching the per-request store handle.
 pub async fn require_auth(
     State(state): State<Arc<WebState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if state.config().auth.is_none() {
-        req.extensions_mut().insert(RequestAuth::anonymous());
+    let path = req.uri().path();
+    if is_public_asset(path) {
         return next.run(req).await;
     }
 
-    let path = req.uri().path();
-    let is_public = matches!(
+    match &state.config().auth {
+        AuthMode::None => {
+            let Some(service) = state.single_service() else {
+                tracing::error!("WebState misconfigured: AuthMode::None requires a single service");
+                return auth_error_response(
+                    &req,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal Server Error",
+                    "server store is unavailable",
+                );
+            };
+            req.extensions_mut().insert(RequestAuth::unauthenticated());
+            req.extensions_mut().insert(Arc::clone(service));
+            next.run(req).await
+        }
+        AuthMode::Password(_) => handle_password_auth(&state, req, next).await,
+        AuthMode::TrustedProxy(proxy) => handle_proxy_auth(&state, proxy, req, next).await,
+    }
+}
+
+fn is_public_asset(path: &str) -> bool {
+    matches!(
         path,
-        "/login"
-            | "/assets/style.css"
-            | "/assets/app.js"
-            | "/assets/logo.svg"
-            | "/assets/favicon.svg"
-    );
+        "/assets/style.css" | "/assets/app.js" | "/assets/logo.svg" | "/assets/favicon.svg"
+    )
+}
+
+async fn handle_password_auth(state: &Arc<WebState>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path();
     let session_csrf = extract_session_cookie(req.headers())
         .and_then(|token| state.sessions().validate_session(token));
 
-    if is_public {
-        let auth_ctx = session_csrf.map_or_else(RequestAuth::anonymous, RequestAuth::authenticated);
+    if path == "/login" {
+        let auth_ctx =
+            session_csrf.map_or_else(RequestAuth::unauthenticated, RequestAuth::with_csrf);
         req.extensions_mut().insert(auth_ctx);
         return next.run(req).await;
     }
@@ -438,9 +620,174 @@ pub async fn require_auth(
         }
     }
 
+    let Some(service) = state.single_service() else {
+        tracing::error!("WebState misconfigured: AuthMode::Password requires a single service");
+        return auth_error_response(
+            &req,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "server store is unavailable",
+        );
+    };
     req.extensions_mut()
-        .insert(RequestAuth::authenticated(csrf_token));
+        .insert(RequestAuth::with_csrf(csrf_token));
+    req.extensions_mut().insert(Arc::clone(service));
     next.run(req).await
+}
+
+async fn handle_proxy_auth(
+    state: &Arc<WebState>,
+    proxy: &ProxyAuthConfig,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if matches!(path, "/login" | "/logout") {
+        return auth_error_response(
+            &req,
+            StatusCode::NOT_FOUND,
+            "Not Found",
+            "login and logout are disabled in reverse-proxy auth mode",
+        );
+    }
+
+    let user = match authenticate_proxy_request(req.headers(), proxy) {
+        Ok(user) => user,
+        Err((status, title, message)) => {
+            return auth_error_response(&req, status, title, message);
+        }
+    };
+
+    if is_state_changing(req.method()) && is_cross_site(req.headers()) {
+        return auth_error_response(
+            &req,
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "cross-site request blocked",
+        );
+    }
+
+    let service = match state.service_for_user(&user.username).await {
+        Ok(svc) => svc,
+        Err(err) => {
+            tracing::error!(user = %user.username, error = %err, "failed to open user store");
+            return auth_error_response(
+                &req,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to open user store",
+            );
+        }
+    };
+
+    req.extensions_mut()
+        .insert(RequestAuth::with_proxy_user(user));
+    req.extensions_mut().insert(service);
+    next.run(req).await
+}
+
+fn authenticate_proxy_request(
+    headers: &HeaderMap,
+    proxy: &ProxyAuthConfig,
+) -> Result<AuthenticatedUser, (StatusCode, &'static str, &'static str)> {
+    if let Some(expected_secret) = &proxy.secret {
+        // Non-UTF-8 secret headers fail auth cleanly because valid ProxySecret values are ASCII-graphic.
+        match single_header(headers, PROXY_SECRET_HEADER_NAME) {
+            SingleHeader::Duplicate => {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized",
+                    "duplicate proxy secret header",
+                ));
+            }
+            SingleHeader::Present(val)
+                if val.to_str().is_ok_and(|raw| expected_secret.matches(raw)) => {}
+            SingleHeader::Missing | SingleHeader::Present(_) => {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized",
+                    "invalid or missing proxy secret",
+                ));
+            }
+        }
+    }
+
+    let raw_user = match single_header(headers, &proxy.user_header) {
+        SingleHeader::Missing => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "missing authenticated user header",
+            ));
+        }
+        SingleHeader::Duplicate => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Bad Request",
+                "duplicate authenticated user header",
+            ));
+        }
+        SingleHeader::Present(val) => val.to_str().map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Bad Request",
+                "invalid username header",
+            )
+        })?,
+    };
+
+    let Ok(username) = Username::parse(raw_user) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            "invalid username header",
+        ));
+    };
+
+    if let Some(allowed) = &proxy.allowed_users
+        && !allowed.contains(&username)
+    {
+        return Err((StatusCode::FORBIDDEN, "Forbidden", "user is not authorized"));
+    }
+
+    let is_admin = proxy.admin_user.as_ref() == Some(&username);
+    Ok(AuthenticatedUser { username, is_admin })
+}
+
+enum SingleHeader<'a> {
+    Missing,
+    Present(&'a HeaderValue),
+    Duplicate,
+}
+
+fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> SingleHeader<'_> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, _) => SingleHeader::Missing,
+        (Some(value), None) => SingleHeader::Present(value),
+        (Some(_), Some(_)) => SingleHeader::Duplicate,
+    }
+}
+
+fn is_cross_site(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("sec-fetch-site")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|val| val.trim().eq_ignore_ascii_case("cross-site"))
+}
+
+fn auth_error_response(
+    req: &Request,
+    status: StatusCode,
+    title: &'static str,
+    message: &'static str,
+) -> Response {
+    if req.uri().path().starts_with("/api/") {
+        return json_auth_error(status, message);
+    }
+    let html = layout::error_page(status.as_u16(), title, message);
+    (status, Html(html.into_string())).into_response()
 }
 
 fn unauthenticated_response(req: &Request) -> Response {
@@ -538,11 +885,86 @@ mod tests {
     }
 
     #[test]
+    fn proxy_secret_validation_redaction_and_matching() {
+        let Ok(secret) = "s3cr3t-Token_42!".parse::<ProxySecret>() else {
+            panic!("valid proxy secret should parse");
+        };
+        assert_eq!(format!("{secret:?}"), "ProxySecret([redacted])");
+        assert!(secret.matches("s3cr3t-Token_42!"));
+        assert!(!secret.matches("wrong"));
+
+        assert_eq!("".parse::<ProxySecret>(), Err(ParseProxySecretError::Empty));
+        assert_eq!(
+            "has space".parse::<ProxySecret>(),
+            Err(ParseProxySecretError::InvalidChar)
+        );
+        assert_eq!(
+            " leading".parse::<ProxySecret>(),
+            Err(ParseProxySecretError::InvalidChar)
+        );
+        assert_eq!(
+            "café".parse::<ProxySecret>(),
+            Err(ParseProxySecretError::InvalidChar)
+        );
+        assert!(
+            !ParseProxySecretError::Empty
+                .to_string()
+                .contains("s3cr3t-Token_42!")
+        );
+        assert!(
+            !ParseProxySecretError::InvalidChar
+                .to_string()
+                .contains("has space")
+        );
+    }
+
+    #[test]
+    fn parse_proxy_user_header_trims_and_rejects_invalid() {
+        let Ok(header_name) = parse_proxy_user_header("  X-Forwarded-User  ") else {
+            panic!("valid header name should parse");
+        };
+        assert_eq!(header_name.as_str(), "x-forwarded-user");
+
+        assert!(parse_proxy_user_header("").is_err());
+        assert!(parse_proxy_user_header("   ").is_err());
+        assert!(parse_proxy_user_header("Bad Header").is_err());
+        assert!(parse_proxy_user_header("Bad:Header").is_err());
+    }
+
+    #[test]
+    fn is_cross_site_is_case_insensitive_and_trimmed() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_cross_site(&headers));
+
+        if let Ok(val) = HeaderValue::from_str("same-origin") {
+            headers.append("sec-fetch-site", val);
+        }
+        assert!(!is_cross_site(&headers));
+
+        if let Ok(val) = HeaderValue::from_str("  Cross-Site ") {
+            headers.append("sec-fetch-site", val);
+        }
+        assert!(is_cross_site(&headers));
+    }
+
+    #[test]
     fn debug_output_redacts_secrets() {
-        let auth = RequestAuth::authenticated("secret-csrf-token".to_owned());
+        let auth = RequestAuth::with_csrf("secret-csrf-token".to_owned());
         let auth_dbg = format!("{auth:?}");
         assert!(!auth_dbg.contains("secret-csrf-token"));
         assert!(auth_dbg.contains("authenticated: true"));
+
+        let Ok(alice) = Username::parse("alice") else {
+            panic!("username should parse");
+        };
+        let proxy_auth = RequestAuth::with_proxy_user(AuthenticatedUser {
+            username: alice,
+            is_admin: true,
+        });
+        let proxy_dbg = format!("{proxy_auth:?}");
+        assert!(proxy_dbg.contains("authenticated: true"));
+        assert!(proxy_dbg.contains("alice"));
+        assert!(proxy_dbg.contains("is_admin: true"));
 
         let store = SessionStore::new();
         let Ok((sid, csrf)) = store.create_session() else {

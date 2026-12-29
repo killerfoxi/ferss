@@ -1,13 +1,14 @@
 //! Server-rendered HTML page handlers for Home Overview, Streams, and Search.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::response::Html;
 use ferss_core::{
-    EmptySearchQueryError, FeedId, FolderId, ReadFilter, SearchQuery, SidebarSummary, StreamScope,
-    UiPreferences, UnixMillis,
+    EmptySearchQueryError, FeedId, FolderId, ReadFilter, ReaderService, SearchQuery,
+    SidebarSummary, StreamScope, UiPreferences, UnixMillis,
 };
 use serde::Deserialize;
 
@@ -29,9 +30,10 @@ const SEARCH_LIMIT: u32 = 50;
 /// Returns [`PageError`] if updating the session watermark or loading overview counts fails.
 pub async fn overview(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Extension(auth): Extension<RequestAuth>,
 ) -> Result<Html<String>, PageError> {
-    let (now, summary, preferences) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&service, state.config().session_gap).await?;
     let ctx = PageContext {
         title: "Home",
         active_nav: ActiveNav::Overview,
@@ -40,6 +42,7 @@ pub async fn overview(
         search_query: "",
         stream_controls: None,
         csrf_token: auth.csrf_token(),
+        current_user: auth.user(),
     };
     let content = overview::render(&summary, now);
     Ok(Html(layout::page_shell(&ctx, &content).into_string()))
@@ -51,13 +54,14 @@ pub async fn overview(
 /// Returns [`PageError`] if updating session state or querying entries fails.
 pub async fn stream_all(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Extension(auth): Extension<RequestAuth>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
-    let (now, summary, preferences) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&service, state.config().session_gap).await?;
     let options = NormalizedStreamOptions::from_params(&params, preferences);
     let scope = StreamScope::All;
-    let page = load_stream_page(&state, scope, options).await?;
+    let page = load_stream_page(&service, state.config().page_size, scope, options).await?;
 
     let ctx = PageContext {
         title: "All Items",
@@ -73,6 +77,7 @@ pub async fn stream_all(
             refresh_feed_id: None,
         }),
         csrf_token: auth.csrf_token(),
+        current_user: auth.user(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::All {
@@ -95,12 +100,13 @@ pub async fn stream_all(
 /// Returns [`PageError`] if `id` is invalid, the folder is missing, or querying fails.
 pub async fn stream_folder(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Extension(auth): Extension<RequestAuth>,
     Path(raw_id): Path<String>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
     let folder_id: FolderId = raw_id.parse().map_err(WebError::from)?;
-    let (now, summary, preferences) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&service, state.config().session_gap).await?;
     let options = NormalizedStreamOptions::from_params(&params, preferences);
     let folder_overview = summary
         .folders
@@ -109,7 +115,7 @@ pub async fn stream_folder(
         .ok_or_else(|| WebError::not_found(format!("folder {folder_id} not found")))?;
 
     let scope = StreamScope::Folder(folder_id);
-    let page = load_stream_page(&state, scope, options).await?;
+    let page = load_stream_page(&service, state.config().page_size, scope, options).await?;
 
     let ctx = PageContext {
         title: folder_overview.folder.name.as_str(),
@@ -125,6 +131,7 @@ pub async fn stream_folder(
             refresh_feed_id: None,
         }),
         csrf_token: auth.csrf_token(),
+        current_user: auth.user(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::Folder {
@@ -148,12 +155,13 @@ pub async fn stream_folder(
 /// Returns [`PageError`] if `id` is invalid, the feed is missing, or querying fails.
 pub async fn stream_feed(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Extension(auth): Extension<RequestAuth>,
     Path(raw_id): Path<String>,
     Query(params): Query<StreamParams>,
 ) -> Result<Html<String>, PageError> {
     let feed_id: FeedId = raw_id.parse().map_err(WebError::from)?;
-    let (now, summary, preferences) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&service, state.config().session_gap).await?;
     let options = NormalizedStreamOptions::from_params(&params, preferences);
     let feed_overview = summary
         .folders
@@ -164,7 +172,7 @@ pub async fn stream_feed(
         .ok_or_else(|| WebError::not_found(format!("feed {feed_id} not found")))?;
 
     let scope = StreamScope::Feed(feed_id);
-    let page = load_stream_page(&state, scope, options).await?;
+    let page = load_stream_page(&service, state.config().page_size, scope, options).await?;
 
     let ctx = PageContext {
         title: feed_overview.feed.display_title(),
@@ -180,6 +188,7 @@ pub async fn stream_feed(
             refresh_feed_id: Some(feed_id),
         }),
         csrf_token: auth.csrf_token(),
+        current_user: auth.user(),
     };
     let content = stream::render(&stream::StreamPage {
         header: stream::StreamHeader::Feed {
@@ -215,10 +224,11 @@ pub struct SearchParams {
 /// Returns [`PageError`] if the scope is malformed or database/search execution fails.
 pub async fn search(
     State(state): State<Arc<WebState>>,
+    Extension(service): Extension<Arc<ReaderService>>,
     Extension(auth): Extension<RequestAuth>,
     Query(params): Query<SearchParams>,
 ) -> Result<Html<String>, PageError> {
-    let (now, summary, preferences) = page_prelude(&state).await?;
+    let (now, summary, preferences) = page_prelude(&service, state.config().session_gap).await?;
 
     let raw_query = params.q.unwrap_or_default();
     let scope = params
@@ -228,7 +238,7 @@ pub async fn search(
     let filter = parse_or_default(params.filter.as_deref(), ReadFilter::All);
     let hits = match SearchQuery::parse(&raw_query) {
         Ok(parsed) => {
-            state
+            service
                 .store()
                 .search_entries(&parsed, scope, filter, SEARCH_LIMIT)
                 .await?
@@ -245,6 +255,7 @@ pub async fn search(
         search_query: raw_query.trim(),
         stream_controls: None,
         csrf_token: auth.csrf_token(),
+        current_user: auth.user(),
     };
     let content = search_tpl::render(&search_tpl::SearchPage {
         query: &raw_query,
@@ -258,14 +269,12 @@ pub async fn search(
 }
 
 async fn page_prelude(
-    state: &WebState,
+    service: &ReaderService,
+    session_gap: Duration,
 ) -> Result<(UnixMillis, SidebarSummary, UiPreferences), WebError> {
     let now = UnixMillis::now();
-    state
-        .store()
-        .touch_session(now, state.config().session_gap)
-        .await?;
-    let summary = state.store().sidebar_summary().await?;
-    let preferences = state.store().ui_preferences().await?;
+    service.store().touch_session(now, session_gap).await?;
+    let summary = service.store().sidebar_summary().await?;
+    let preferences = service.store().ui_preferences().await?;
     Ok((now, summary, preferences))
 }

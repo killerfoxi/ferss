@@ -6,6 +6,8 @@ use ferss_core::{
 };
 use maud::{DOCTYPE, Html, html};
 
+use crate::auth::AuthenticatedUser;
+
 use super::{feed_is_failing, monogram, monogram_hue, stream_url};
 
 const THEME_INIT_SCRIPT: &str = r#"(function(){try{var t=localStorage.getItem("ferss-theme");if(t==="dark"||t==="light"){document.documentElement.dataset.theme=t;}else if(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches){document.documentElement.dataset.theme="dark";}else{document.documentElement.dataset.theme="light";}}catch(_){document.documentElement.dataset.theme="light";}})();"#;
@@ -57,8 +59,10 @@ pub struct PageContext<'a> {
     pub search_query: &'a str,
     /// Stream-specific toolbar controls, if on a stream view.
     pub stream_controls: Option<StreamControls>,
-    /// Optional per-session CSRF token emitted when authentication is active.
+    /// Optional per-session CSRF token emitted when password authentication is active.
     pub csrf_token: Option<&'a str>,
+    /// Authenticated reverse-proxy user when trusted-proxy auth is active.
+    pub current_user: Option<&'a AuthenticatedUser>,
 }
 
 /// Renders the shared `<head>` block including theme initialization and optional CSRF metadata.
@@ -208,6 +212,11 @@ fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
                     aria-label="Keyboard shortcuts"
                 {
                     "?"
+                }
+                @if let Some(user) = ctx.current_user {
+                    span.user-pill title=(format!("Signed in as {}", user.username.as_str())) {
+                        (user.username.as_str())
+                    }
                 }
                 @if let Some(token) = ctx.csrf_token {
                     form.logout-form action="/logout" method="post" {
