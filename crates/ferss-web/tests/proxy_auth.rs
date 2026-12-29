@@ -1,15 +1,17 @@
 //! Integration tests for trusted reverse-proxy auth and isolated per-user stores.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderName, Method, Request, StatusCode, header};
 use ferss_core::{PollerConfig, RetentionPolicy, Username};
 use ferss_web::{
-    AuthMode, DEFAULT_PROXY_USER_HEADER, PROXY_SECRET_HEADER_NAME, ProxyAuthConfig, ProxySecret,
-    UserStoreManager, WebConfig, WebState, router,
+    AuthMode, DEFAULT_PROXY_USER_HEADER, IpCidr, PROXY_SECRET_HEADER_NAME, ProxyAuthConfig,
+    ProxySecret, UserStoreManager, WebConfig, WebState, router, serve,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -79,12 +81,13 @@ impl Drop for MockServer {
     }
 }
 
-fn proxy_app(
+fn proxy_state(
     users_root: std::path::PathBuf,
     secret: Option<&str>,
+    trusted_proxies: Option<&[&str]>,
     allowed: Option<&[&str]>,
     admin: Option<&str>,
-) -> axum::Router {
+) -> Arc<WebState> {
     let Ok(manager) = UserStoreManager::new(
         users_root,
         PollerConfig::default(),
@@ -97,6 +100,17 @@ fn proxy_app(
             panic!("proxy secret should parse");
         };
         parsed
+    });
+    let trusted_proxies = trusted_proxies.map(|cidrs| {
+        cidrs
+            .iter()
+            .map(|raw| {
+                let Ok(parsed) = raw.parse::<IpCidr>() else {
+                    panic!("trusted proxy CIDR should parse");
+                };
+                parsed
+            })
+            .collect::<Vec<_>>()
     });
     let allowed_users = allowed.map(|names| {
         names
@@ -115,7 +129,7 @@ fn proxy_app(
         };
         parsed
     });
-    let state = Arc::new(WebState::new_multi_user(
+    Arc::new(WebState::new_multi_user(
         Arc::new(manager),
         WebConfig {
             session_gap: Duration::from_mins(30),
@@ -123,12 +137,29 @@ fn proxy_app(
             auth: AuthMode::TrustedProxy(ProxyAuthConfig {
                 user_header: HeaderName::from_static(DEFAULT_PROXY_USER_HEADER),
                 secret,
+                trusted_proxies,
                 allowed_users,
                 admin_user,
             }),
         },
-    ));
-    router(state)
+    ))
+}
+
+fn proxy_app(
+    users_root: std::path::PathBuf,
+    secret: Option<&str>,
+    allowed: Option<&[&str]>,
+    admin: Option<&str>,
+) -> axum::Router {
+    router(proxy_state(users_root, secret, None, allowed, admin))
+}
+
+fn with_peer(mut req: Request<Body>, addr: &str) -> Request<Body> {
+    let Ok(socket_addr) = addr.parse::<SocketAddr>() else {
+        panic!("socket addr should parse");
+    };
+    req.extensions_mut().insert(ConnectInfo(socket_addr));
+    req
 }
 
 async fn send_req(app: &axum::Router, req: Request<Body>) -> (StatusCode, String) {
@@ -536,4 +567,176 @@ async fn proxy_users_have_completely_isolated_stores_and_user_pill() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(alice_search_self.contains("Alice Secret Article"));
+}
+
+#[tokio::test]
+async fn trusted_proxies_enforces_peer_ip_without_secret_and_supports_v4_mapped_v6() {
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir should create");
+    };
+    let app = router(proxy_state(
+        tmp.path().join("users"),
+        None,
+        Some(&["10.0.0.2/32"]),
+        None,
+        None,
+    ));
+
+    // Trusted IPv4 peer succeeds without any shared secret header.
+    let (status, _) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), None, None, None),
+            "10.0.0.2:41234",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Dual-stack IPv4-mapped IPv6 peer matches the IPv4 rule.
+    let (status, _) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), None, None, None),
+            "[::ffff:10.0.0.2]:41235",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Untrusted peer gets 403 HTML for pages and 403 JSON for API routes.
+    let (status, body) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), None, None, None),
+            "10.0.0.99:41236",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("trusted proxy"));
+    assert!(body.contains("/assets/style.css"));
+
+    let (status, body) = send_req(
+        &app,
+        with_peer(
+            proxy_request(
+                Method::GET,
+                "/api/settings",
+                Some("alice"),
+                None,
+                None,
+                None,
+            ),
+            "10.0.0.99:41237",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        parse_json(&body)["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("trusted proxy"))
+    );
+
+    // Missing ConnectInfo fails closed with 403.
+    let (status, _) = send_req(
+        &app,
+        proxy_request(Method::GET, "/", Some("alice"), None, None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn trusted_proxies_combines_with_shared_secret() {
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir should create");
+    };
+    let secret = "layered-secret";
+    let app = router(proxy_state(
+        tmp.path().join("users"),
+        Some(secret),
+        Some(&["10.0.0.0/24"]),
+        None,
+        None,
+    ));
+
+    // Untrusted peer fails with 403 even when the secret matches.
+    let (status, _) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), Some(secret), None, None),
+            "192.168.1.10:50000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Trusted peer with wrong secret fails with 401.
+    let (status, _) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), Some("wrong"), None, None),
+            "10.0.0.42:50001",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Trusted peer with valid secret succeeds with 200.
+    let (status, _) = send_req(
+        &app,
+        with_peer(
+            proxy_request(Method::GET, "/", Some("alice"), Some(secret), None, None),
+            "10.0.0.42:50002",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn serve_populates_connect_info_for_trusted_proxies() {
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir should create");
+    };
+    let state = proxy_state(
+        tmp.path().join("users"),
+        None,
+        Some(&["127.0.0.1/32"]),
+        None,
+        None,
+    );
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("listener should bind");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr should succeed");
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve(listener, state, shutdown_rx));
+
+    let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+        panic!("TCP connect should succeed");
+    };
+    let raw_req = format!(
+        "GET /api/settings HTTP/1.1\r\nHost: {addr}\r\nRemote-User: alice\r\nConnection: close\r\n\r\n"
+    );
+    if let Err(err) = stream.write_all(raw_req.as_bytes()).await {
+        panic!("write request failed: {err}");
+    }
+    let mut raw_resp = String::new();
+    if let Err(err) = stream.read_to_string(&mut raw_resp).await {
+        panic!("read response failed: {err}");
+    }
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from real TCP peer 127.0.0.1, got: {raw_resp}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let Ok(Ok(())) = server_task.await else {
+        panic!("server task should shut down cleanly");
+    };
 }

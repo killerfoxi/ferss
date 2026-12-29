@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use ferss_core::{ParseUsernameError, PollerConfig, RetentionPolicy, Username};
 use ferss_web::{
-    AuthConfig, AuthMode, ParsePasswordHashError, ParseProxySecretError, ParseProxyUserHeaderError,
-    PasswordHash, ProxyAuthConfig, ProxySecret, WebConfig, parse_proxy_user_header,
+    AuthConfig, AuthMode, IpCidr, ParseIpCidrError, ParsePasswordHashError, ParseProxySecretError,
+    ParseProxyUserHeaderError, PasswordHash, ProxyAuthConfig, ProxySecret, WebConfig,
+    parse_proxy_user_header,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -73,6 +74,10 @@ pub struct ProxyAuthFileConfig {
     pub user_header: String,
     /// Optional shared secret expected in `X-Ferss-Proxy-Secret`.
     pub secret: Option<ProxySecret>,
+    /// Optional path to a file containing the shared secret expected in `X-Ferss-Proxy-Secret`.
+    pub secret_file: Option<PathBuf>,
+    /// Optional TCP peer IP/CIDR allowlist for trusted reverse proxies.
+    pub trusted_proxies: Option<Vec<IpCidr>>,
     /// Optional allowlist of usernames permitted to access `ferss`.
     pub allowed_users: Option<Vec<Username>>,
     /// Optional admin username authorized for `/admin`.
@@ -85,6 +90,8 @@ impl Default for ProxyAuthFileConfig {
             enabled: false,
             user_header: DEFAULT_PROXY_USER_HEADER.to_owned(),
             secret: None,
+            secret_file: None,
+            trusted_proxies: None,
             allowed_users: None,
             admin_user: None,
         }
@@ -178,6 +185,10 @@ pub struct EnvOverrides {
     pub proxy_enabled: Option<String>,
     /// `FERSS_PROXY_SECRET`.
     pub proxy_secret: Option<String>,
+    /// `FERSS_PROXY_SECRET_FILE`.
+    pub proxy_secret_file: Option<PathBuf>,
+    /// `FERSS_TRUSTED_PROXIES` (comma-separated list of IPs/CIDRs).
+    pub trusted_proxies: Option<String>,
     /// `FERSS_ADMIN_USER`.
     pub admin_user: Option<String>,
 }
@@ -194,6 +205,8 @@ impl EnvOverrides {
             password_hash: non_empty_env("FERSS_PASSWORD_HASH"),
             proxy_enabled: non_empty_env("FERSS_PROXY_ENABLED"),
             proxy_secret: non_empty_env("FERSS_PROXY_SECRET"),
+            proxy_secret_file: non_empty_env("FERSS_PROXY_SECRET_FILE").map(PathBuf::from),
+            trusted_proxies: non_empty_env("FERSS_TRUSTED_PROXIES"),
             admin_user: non_empty_env("FERSS_ADMIN_USER"),
         }
     }
@@ -261,9 +274,13 @@ impl ResolvedConfig {
             AuthMode::None => Some(
                 "binding to a non-loopback address without authentication enabled; run `ferss hash-password` and set `[auth] password_hash`, or enable `[auth.proxy]` in config.toml",
             ),
-            AuthMode::TrustedProxy(proxy) if proxy.secret.is_none() => Some(
-                "binding to a non-loopback address with `[auth.proxy]` enabled and no shared secret; set `[auth.proxy] secret` or `FERSS_PROXY_SECRET` to prevent header spoofing",
-            ),
+            AuthMode::TrustedProxy(proxy)
+                if proxy.secret.is_none() && proxy.trusted_proxies.is_none() =>
+            {
+                Some(
+                    "binding to a non-loopback address with `[auth.proxy]` enabled and neither `trusted_proxies` nor `secret`/`secret_file` configured; set `[auth.proxy] trusted_proxies`, `secret`, or `secret_file` to prevent header spoofing",
+                )
+            }
             AuthMode::Password(_) | AuthMode::TrustedProxy(_) => None,
         }
     }
@@ -333,6 +350,39 @@ pub enum LoadConfigError {
     /// `FERSS_PROXY_SECRET` failed validation.
     #[error("invalid FERSS_PROXY_SECRET: {0}")]
     InvalidEnvProxySecret(#[from] ParseProxySecretError),
+    /// Both `secret` and `secret_file` were specified at the same configuration layer.
+    #[error("conflicting proxy secret config: cannot set both `secret` and `secret_file`")]
+    ConflictingProxySecret,
+    /// Reading the configured proxy secret file failed.
+    #[error("failed to read proxy secret file {}", path.display())]
+    ReadProxySecretFile {
+        /// Secret file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Contents of the configured proxy secret file failed [`ProxySecret`] validation.
+    #[error("invalid proxy secret in file {}", path.display())]
+    InvalidProxySecretFile {
+        /// Secret file path.
+        path: PathBuf,
+        /// Underlying secret validation error.
+        #[source]
+        source: ParseProxySecretError,
+    },
+    /// An entry in `FERSS_TRUSTED_PROXIES` failed IP/CIDR parsing.
+    #[error("invalid FERSS_TRUSTED_PROXIES entry '{value}'")]
+    InvalidEnvTrustedProxies {
+        /// Invalid raw entry.
+        value: String,
+        /// Underlying CIDR parse error.
+        #[source]
+        source: ParseIpCidrError,
+    },
+    /// `trusted_proxies` was explicitly configured as an empty list.
+    #[error("auth.proxy.trusted_proxies must contain at least one IP address or CIDR range")]
+    EmptyTrustedProxies,
     /// `FERSS_ADMIN_USER` failed username validation.
     #[error("invalid FERSS_ADMIN_USER: {0}")]
     InvalidEnvAdminUser(#[from] ParseUsernameError),
@@ -460,11 +510,26 @@ pub fn load_config(
     if let Some(raw_hash) = env.password_hash.as_deref() {
         app.auth.password_hash = Some(raw_hash.parse::<PasswordHash>()?);
     }
+    if app.auth.proxy.secret.is_some() && app.auth.proxy.secret_file.is_some() {
+        return Err(LoadConfigError::ConflictingProxySecret);
+    }
+    if env.proxy_secret.is_some() && env.proxy_secret_file.is_some() {
+        return Err(LoadConfigError::ConflictingProxySecret);
+    }
+
     if let Some(raw_enabled) = env.proxy_enabled.as_deref() {
         app.auth.proxy.enabled = parse_env_bool(raw_enabled)?;
     }
     if let Some(raw_secret) = env.proxy_secret.as_deref() {
         app.auth.proxy.secret = Some(raw_secret.parse::<ProxySecret>()?);
+        app.auth.proxy.secret_file = None;
+    }
+    if let Some(secret_file) = &env.proxy_secret_file {
+        app.auth.proxy.secret = None;
+        app.auth.proxy.secret_file = Some(secret_file.clone());
+    }
+    if let Some(raw_proxies) = env.trusted_proxies.as_deref() {
+        app.auth.proxy.trusted_proxies = Some(parse_env_trusted_proxies(raw_proxies)?);
     }
     if let Some(raw_admin) = env.admin_user.as_deref() {
         app.auth.proxy.admin_user = Some(Username::parse(raw_admin)?);
@@ -499,6 +564,20 @@ fn resolve_auth_mode(auth: &AuthFileConfig) -> Result<AuthMode, LoadConfigError>
     }
     if auth.proxy.enabled {
         let user_header = parse_proxy_user_header(&auth.proxy.user_header)?;
+        let secret = match (&auth.proxy.secret, &auth.proxy.secret_file) {
+            (Some(_), Some(_)) => return Err(LoadConfigError::ConflictingProxySecret),
+            (Some(secret), None) => Some(secret.clone()),
+            (None, Some(path)) => Some(read_proxy_secret_file(path)?),
+            (None, None) => None,
+        };
+        if auth
+            .proxy
+            .trusted_proxies
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(LoadConfigError::EmptyTrustedProxies);
+        }
         let allowed_users = auth
             .proxy
             .allowed_users
@@ -514,7 +593,8 @@ fn resolve_auth_mode(auth: &AuthFileConfig) -> Result<AuthMode, LoadConfigError>
         }
         return Ok(AuthMode::TrustedProxy(ProxyAuthConfig {
             user_header,
-            secret: auth.proxy.secret.clone(),
+            secret,
+            trusted_proxies: auth.proxy.trusted_proxies.clone(),
             allowed_users,
             admin_user: auth.proxy.admin_user.clone(),
         }));
@@ -522,6 +602,38 @@ fn resolve_auth_mode(auth: &AuthFileConfig) -> Result<AuthMode, LoadConfigError>
     Ok(auth.password_hash.clone().map_or(AuthMode::None, |hash| {
         AuthMode::Password(AuthConfig::new(hash))
     }))
+}
+
+fn read_proxy_secret_file(path: &std::path::Path) -> Result<ProxySecret, LoadConfigError> {
+    let raw =
+        std::fs::read_to_string(path).map_err(|source| LoadConfigError::ReadProxySecretFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    ProxySecret::parse(raw.trim()).map_err(|source| LoadConfigError::InvalidProxySecretFile {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn parse_env_trusted_proxies(raw: &str) -> Result<Vec<IpCidr>, LoadConfigError> {
+    let entries: Vec<IpCidr> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .parse::<IpCidr>()
+                .map_err(|source| LoadConfigError::InvalidEnvTrustedProxies {
+                    value: entry.to_owned(),
+                    source,
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    if entries.is_empty() {
+        return Err(LoadConfigError::EmptyTrustedProxies);
+    }
+    Ok(entries)
 }
 
 fn parse_env_bool(raw: &str) -> Result<bool, LoadConfigError> {
@@ -830,5 +942,283 @@ admin_user = "alice"
             err,
             Err(LoadConfigError::ExplicitConfigMissing { .. })
         ));
+    }
+
+    #[test]
+    fn trusted_proxies_toml_env_and_empty_rejection() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let config_path = tmp.path().join("trusted.toml");
+        let toml_body = r#"
+[server]
+bind = "0.0.0.0"
+
+[auth.proxy]
+enabled = true
+trusted_proxies = ["10.0.0.2", "10.0.1.0/24", "fd00::/8"]
+"#;
+        if let Err(err) = std::fs::write(&config_path, toml_body) {
+            panic!("write trusted.toml failed: {err}");
+        }
+        let defaults = XdgPaths {
+            config_file: config_path,
+            data_dir: tmp.path().join("data"),
+        };
+
+        // trusted_proxies silences the non-loopback warning even without a shared secret.
+        let Ok(resolved) = load_config(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &defaults,
+        ) else {
+            panic!("trusted_proxies config should load");
+        };
+        assert!(resolved.non_loopback_auth_warning().is_none());
+        let AuthMode::TrustedProxy(proxy) = resolved.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        assert!(proxy.secret.is_none());
+        let Some(cidrs) = proxy.trusted_proxies else {
+            panic!("expected trusted_proxies");
+        };
+        assert_eq!(cidrs.len(), 3);
+        assert_eq!(cidrs[0].to_string(), "10.0.0.2/32");
+        assert_eq!(cidrs[1].to_string(), "10.0.1.0/24");
+        assert_eq!(cidrs[2].to_string(), "fd00::/8");
+
+        // FERSS_TRUSTED_PROXIES overrides TOML and trims whitespace.
+        let env = EnvOverrides {
+            trusted_proxies: Some(" 192.168.10.1 , ::1 ".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let Ok(from_env) = load_config(&CliOverrides::default(), &env, &defaults) else {
+            panic!("FERSS_TRUSTED_PROXIES should load");
+        };
+        let AuthMode::TrustedProxy(proxy) = from_env.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        let Some(env_cidrs) = proxy.trusted_proxies else {
+            panic!("expected trusted_proxies from env");
+        };
+        assert_eq!(env_cidrs.len(), 2);
+        assert_eq!(env_cidrs[0].to_string(), "192.168.10.1/32");
+        assert_eq!(env_cidrs[1].to_string(), "::1/128");
+
+        // Empty or invalid FERSS_TRUSTED_PROXIES fails with typed errors.
+        let empty_env = EnvOverrides {
+            trusted_proxies: Some(" , ".to_owned()),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &empty_env, &defaults),
+            Err(LoadConfigError::EmptyTrustedProxies)
+        ));
+        let bad_env = EnvOverrides {
+            trusted_proxies: Some("10.0.0.1/33".to_owned()),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &bad_env, &defaults),
+            Err(LoadConfigError::InvalidEnvTrustedProxies { .. })
+        ));
+
+        // Explicit empty list in TOML fails with EmptyTrustedProxies.
+        let empty_toml_path = tmp.path().join("empty-proxies.toml");
+        if let Err(err) = std::fs::write(
+            &empty_toml_path,
+            "[auth.proxy]\nenabled = true\ntrusted_proxies = []\n",
+        ) {
+            panic!("write empty-proxies.toml failed: {err}");
+        }
+        let empty_defaults = XdgPaths {
+            config_file: empty_toml_path,
+            data_dir: tmp.path().join("data2"),
+        };
+        assert!(matches!(
+            load_config(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &empty_defaults
+            ),
+            Err(LoadConfigError::EmptyTrustedProxies)
+        ));
+    }
+
+    #[test]
+    fn proxy_secret_file_trims_and_respects_env_overrides() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let secret_path = tmp.path().join("proxy.secret");
+        if let Err(err) = std::fs::write(&secret_path, "  file-proxy-secret \r\n") {
+            panic!("write proxy.secret failed: {err}");
+        }
+
+        // TOML secret_file reads and trims trailing whitespace/newlines.
+        let config_path = tmp.path().join("secret-file.toml");
+        let toml_body = format!(
+            "[server]\nbind = \"0.0.0.0\"\n\n[auth.proxy]\nenabled = true\nsecret_file = \"{}\"\n",
+            secret_path.display()
+        );
+        if let Err(err) = std::fs::write(&config_path, toml_body) {
+            panic!("write secret-file.toml failed: {err}");
+        }
+        let defaults = XdgPaths {
+            config_file: config_path,
+            data_dir: tmp.path().join("data"),
+        };
+        let Ok(resolved) = load_config(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &defaults,
+        ) else {
+            panic!("secret_file config should load");
+        };
+        assert!(resolved.non_loopback_auth_warning().is_none());
+        let AuthMode::TrustedProxy(proxy) = resolved.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        assert!(
+            proxy
+                .secret
+                .as_ref()
+                .is_some_and(|s| s.matches("file-proxy-secret"))
+        );
+
+        // FERSS_PROXY_SECRET overrides TOML secret_file cleanly.
+        let env_secret = EnvOverrides {
+            proxy_secret: Some("env-wins".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let Ok(override_secret) = load_config(&CliOverrides::default(), &env_secret, &defaults)
+        else {
+            panic!("FERSS_PROXY_SECRET should override TOML secret_file");
+        };
+        let AuthMode::TrustedProxy(proxy) = override_secret.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        assert!(proxy.secret.as_ref().is_some_and(|s| s.matches("env-wins")));
+
+        // FERSS_PROXY_SECRET_FILE overrides TOML secret cleanly.
+        let toml_secret_path = tmp.path().join("inline-secret.toml");
+        if let Err(err) = std::fs::write(
+            &toml_secret_path,
+            "[auth.proxy]\nenabled = true\nsecret = \"inline-secret\"\n",
+        ) {
+            panic!("write inline-secret.toml failed: {err}");
+        }
+        let inline_defaults = XdgPaths {
+            config_file: toml_secret_path,
+            data_dir: tmp.path().join("data2"),
+        };
+        let env_file = EnvOverrides {
+            proxy_secret_file: Some(secret_path),
+            ..EnvOverrides::default()
+        };
+        let Ok(override_file) = load_config(&CliOverrides::default(), &env_file, &inline_defaults)
+        else {
+            panic!("FERSS_PROXY_SECRET_FILE should override TOML secret");
+        };
+        let AuthMode::TrustedProxy(proxy) = override_file.auth_mode else {
+            panic!("expected AuthMode::TrustedProxy");
+        };
+        assert!(
+            proxy
+                .secret
+                .as_ref()
+                .is_some_and(|s| s.matches("file-proxy-secret"))
+        );
+    }
+
+    #[test]
+    fn proxy_secret_file_rejects_conflicts_and_invalid_files() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let defaults = XdgPaths {
+            config_file: tmp.path().join("absent.toml"),
+            data_dir: tmp.path().join("data"),
+        };
+
+        // Both env vars simultaneously fail with ConflictingProxySecret.
+        let both_env = EnvOverrides {
+            proxy_enabled: Some("true".to_owned()),
+            proxy_secret: Some("a".to_owned()),
+            proxy_secret_file: Some(tmp.path().join("unused.secret")),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &both_env, &defaults),
+            Err(LoadConfigError::ConflictingProxySecret)
+        ));
+
+        // Both TOML fields simultaneously fail with ConflictingProxySecret.
+        let both_toml_path = tmp.path().join("both.toml");
+        if let Err(err) = std::fs::write(
+            &both_toml_path,
+            "[auth.proxy]\nenabled = true\nsecret = \"a\"\nsecret_file = \"/tmp/b\"\n",
+        ) {
+            panic!("write both.toml failed: {err}");
+        }
+        let both_defaults = XdgPaths {
+            config_file: both_toml_path,
+            data_dir: tmp.path().join("data2"),
+        };
+        assert!(matches!(
+            load_config(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &both_defaults
+            ),
+            Err(LoadConfigError::ConflictingProxySecret)
+        ));
+
+        // Missing or invalid secret_file fails with typed errors.
+        let missing_env = EnvOverrides {
+            proxy_enabled: Some("true".to_owned()),
+            proxy_secret_file: Some(tmp.path().join("missing.secret")),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &missing_env, &defaults),
+            Err(LoadConfigError::ReadProxySecretFile { .. })
+        ));
+
+        let empty_secret_path = tmp.path().join("empty.secret");
+        if let Err(err) = std::fs::write(&empty_secret_path, "   \n") {
+            panic!("write empty.secret failed: {err}");
+        }
+        let invalid_env = EnvOverrides {
+            proxy_enabled: Some("true".to_owned()),
+            proxy_secret_file: Some(empty_secret_path),
+            ..EnvOverrides::default()
+        };
+        assert!(matches!(
+            load_config(&CliOverrides::default(), &invalid_env, &defaults),
+            Err(LoadConfigError::InvalidProxySecretFile { .. })
+        ));
+
+        let leaky_secret_path = tmp.path().join("space.secret");
+        if let Err(err) = std::fs::write(&leaky_secret_path, "do-not-echo secret\r\n") {
+            panic!("write space.secret failed: {err}");
+        }
+        let leaky_env = EnvOverrides {
+            proxy_enabled: Some("true".to_owned()),
+            proxy_secret_file: Some(leaky_secret_path),
+            ..EnvOverrides::default()
+        };
+        let Err(err) = load_config(&CliOverrides::default(), &leaky_env, &defaults) else {
+            panic!("secret file with spaces should fail");
+        };
+        assert!(matches!(
+            err,
+            LoadConfigError::InvalidProxySecretFile { .. }
+        ));
+        let mut msg = err.to_string();
+        if let Some(src) = std::error::Error::source(&err) {
+            msg.push_str(&src.to_string());
+        }
+        assert!(!msg.contains("do-not-echo"));
     }
 }

@@ -100,6 +100,7 @@ fn proxy_app(users_root: std::path::PathBuf, secret: &str, admin: &str) -> axum:
             auth: AuthMode::TrustedProxy(ProxyAuthConfig {
                 user_header: HeaderName::from_static(DEFAULT_PROXY_USER_HEADER),
                 secret: Some(secret),
+                trusted_proxies: None,
                 allowed_users: None,
                 admin_user: Some(admin_user),
             }),

@@ -69,7 +69,7 @@ In `ferss add`, use `--full-text` to extract full article bodies on future polls
 
 By default, `ferss` reads its configuration from `$XDG_CONFIG_HOME/ferss/config.toml` (falling back to `~/.config/ferss/config.toml`) and stores `ferss.db` and the `fts/` search index in `$XDG_DATA_HOME/ferss` (falling back to `~/.local/share/ferss`). If the default config file does not exist, `ferss` uses built-in defaults. If you pass an explicit `--config` or `FERSS_CONFIG` path that does not exist, startup fails.
 
-Settings resolve in strict precedence order: CLI flags override `FERSS_*` environment variables, which override `config.toml`, which override built-in defaults. The supported environment variables are `FERSS_BIND`, `FERSS_PORT`, `FERSS_DATA_DIR`, `FERSS_CONFIG`, `FERSS_PASSWORD_HASH`, `FERSS_PROXY_ENABLED`, `FERSS_PROXY_SECRET`, and `FERSS_ADMIN_USER`.
+Settings resolve in strict precedence order: CLI flags override `FERSS_*` environment variables, which override `config.toml`, which override built-in defaults. The supported environment variables are `FERSS_BIND`, `FERSS_PORT`, `FERSS_DATA_DIR`, `FERSS_CONFIG`, `FERSS_PASSWORD_HASH`, `FERSS_PROXY_ENABLED`, `FERSS_PROXY_SECRET`, `FERSS_PROXY_SECRET_FILE`, `FERSS_TRUSTED_PROXIES`, and `FERSS_ADMIN_USER`.
 
 The example below lists every supported `config.toml` section and its default value. Unknown keys are rejected, and all three `[poller]` values must be at least `1`.
 
@@ -86,7 +86,9 @@ port = 8080
 [auth.proxy]
 enabled = false
 user_header = "Remote-User"
+# trusted_proxies = ["10.0.0.2", "10.0.1.0/24", "fd00::/8"]
 # secret = "shared-random-secret"
+# secret_file = "/run/secrets/ferss_proxy_secret"
 # allowed_users = ["alice", "bob"]
 # admin_user = "alice"
 
@@ -107,9 +109,9 @@ By default, `server.bind` is loopback (`127.0.0.1`) with no authentication, so `
 
 For single-user password login, generate a hash with `ferss hash-password` and set `[auth] password_hash` in `config.toml` (or export `FERSS_PASSWORD_HASH`). With password login active, all routes except `/login` and static assets require an `HttpOnly`, `SameSite=Lax` session cookie, and state-changing requests validate a CSRF token.
 
-For multi-user hosting behind Caddy, set `[auth.proxy] enabled = true` (or `FERSS_PROXY_ENABLED=true`). `ferss` reads the authenticated username from `user_header` (default `Remote-User`), rejects invalid usernames, and stores each user in a separate database and search index under `<data-dir>/users/<username>/`. Set `secret` (or `FERSS_PROXY_SECRET`) so `ferss` verifies `X-Ferss-Proxy-Secret` and blocks spoofed direct requests. Use `allowed_users` to restrict access to named accounts, and set `admin_user` (or `FERSS_ADMIN_USER`) to unlock the `/admin` dashboard to inspect users and delete feeds, entries, or user data; if `allowed_users` is set, it must include `admin_user`. If you bind to a non-loopback address without authentication, or with `[auth.proxy]` enabled and no shared secret, `ferss` logs a startup warning.
+For multi-user hosting behind Caddy, set `[auth.proxy] enabled = true` (or `FERSS_PROXY_ENABLED=true`). `ferss` reads the authenticated username from `user_header` (default `Remote-User`), rejects invalid usernames, and stores each user in a separate database and search index under `<data-dir>/users/<username>/`. Restrict which peers may send auth headers by setting `trusted_proxies` (or a comma-separated `FERSS_TRUSTED_PROXIES`) to your proxy's IP addresses or CIDR ranges; `trusted_proxies` cannot be empty, and IPv4-mapped IPv6 peer addresses match IPv4 rules automatically. You can also set `secret` (or `FERSS_PROXY_SECRET`), or read a trimmed secret from disk with `secret_file` (or `FERSS_PROXY_SECRET_FILE`), so `ferss` verifies `X-Ferss-Proxy-Secret`; do not set both `secret` and `secret_file` in the same config file or environment. Use `allowed_users` to restrict access to named accounts, and set `admin_user` (or `FERSS_ADMIN_USER`) to unlock the `/admin` dashboard to inspect users and delete feeds, entries, or user data; if `allowed_users` is set, it must include `admin_user`. If you bind to a non-loopback address without authentication, or with `[auth.proxy]` enabled and neither `trusted_proxies` nor a shared secret configured, `ferss` logs a startup warning.
 
-The Caddyfile example below uses `basic_auth` and forwards the authenticated user with a shared secret:
+The Caddyfile example below uses `basic_auth` and forwards the authenticated user with a shared secret. On an isolated private network (such as a Proxmox bridge), you can omit the `X-Ferss-Proxy-Secret` header and restrict `ferss` with `trusted_proxies` instead:
 
 ```caddyfile
 rss.example.com {

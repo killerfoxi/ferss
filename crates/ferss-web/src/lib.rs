@@ -6,6 +6,7 @@ mod routes;
 mod templates;
 pub mod users;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +19,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 pub use auth::{
-    AuthConfig, AuthMode, AuthenticatedUser, DEFAULT_PROXY_USER_HEADER, HashPasswordError,
-    PROXY_SECRET_HEADER_NAME, ParsePasswordHashError, ParseProxySecretError,
+    AuthConfig, AuthMode, AuthenticatedUser, DEFAULT_PROXY_USER_HEADER, HashPasswordError, IpCidr,
+    PROXY_SECRET_HEADER_NAME, ParseIpCidrError, ParsePasswordHashError, ParseProxySecretError,
     ParseProxyUserHeaderError, PasswordHash, ProxyAuthConfig, ProxySecret, RequestAuth,
     hash_password, parse_proxy_user_header, verify_password,
 };
@@ -217,7 +218,7 @@ pub async fn serve(
     state: Arc<WebState>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ServeError> {
-    let app = router(state);
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(wait_for_shutdown(shutdown))
         .await

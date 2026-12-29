@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use argon2::password_hash::phc::PasswordHash as PhcPasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2};
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{AsHeaderName, InvalidHeaderName};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -123,6 +124,200 @@ pub fn parse_proxy_user_header(raw: &str) -> Result<HeaderName, ParseProxyUserHe
     })
 }
 
+/// Error returned when parsing an [`IpCidr`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ParseIpCidrError {
+    /// Input was empty or whitespace-only.
+    #[error("IP address or CIDR range cannot be empty")]
+    Empty,
+    /// Address portion failed standard IPv4/IPv6 parsing.
+    #[error("invalid IP address '{input}'")]
+    InvalidAddress {
+        /// Invalid address substring supplied.
+        input: String,
+        /// Underlying address parse error.
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    /// Prefix length portion could not be parsed as a valid non-negative integer.
+    #[error("invalid CIDR prefix length '{input}'")]
+    InvalidPrefix {
+        /// Invalid prefix substring supplied.
+        input: String,
+    },
+    /// Prefix length exceeded the address family's bit width (`32` for IPv4, `128` for IPv6).
+    #[error("CIDR prefix length /{prefix} exceeds maximum /{max}")]
+    PrefixOutOfRange {
+        /// Parsed prefix length.
+        prefix: u8,
+        /// Maximum valid prefix length (`32` or `128`).
+        max: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpCidrInner {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
+}
+
+/// Validated IPv4 or IPv6 address or CIDR network range.
+///
+/// Bare IP addresses normalize to host prefixes (`/32` for IPv4, `/128` for IPv6).
+/// IPv4-mapped IPv6 addresses (e.g., `::ffff:10.0.0.2`) are canonicalized so dual-stack
+/// sockets match IPv4 rules cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct IpCidr(IpCidrInner);
+
+impl IpCidr {
+    /// Parses a bare IPv4/IPv6 address or CIDR range (e.g., `10.0.0.2`, `10.0.0.0/24`, `::1`,
+    /// `fd00::/8`).
+    ///
+    /// # Errors
+    /// Returns [`ParseIpCidrError`] if `raw` is empty, has an invalid address, or has a
+    /// non-numeric or out-of-range prefix length.
+    pub fn parse(raw: &str) -> Result<Self, ParseIpCidrError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ParseIpCidrError::Empty);
+        }
+
+        let (addr_str, prefix_str) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (trimmed, None),
+        };
+
+        let addr =
+            addr_str
+                .parse::<IpAddr>()
+                .map_err(|source| ParseIpCidrError::InvalidAddress {
+                    input: addr_str.to_owned(),
+                    source,
+                })?;
+
+        let inner = match addr {
+            IpAddr::V4(v4) => {
+                let prefix_len = parse_prefix_len(prefix_str, 32)?;
+                IpCidrInner::V4 {
+                    network: v4.to_bits() & v4_mask(prefix_len),
+                    prefix_len,
+                }
+            }
+            IpAddr::V6(v6) => {
+                let prefix_len = parse_prefix_len(prefix_str, 128)?;
+                match v6.to_ipv4_mapped() {
+                    Some(v4) if prefix_len >= 96 => {
+                        let v4_prefix = prefix_len - 96;
+                        IpCidrInner::V4 {
+                            network: v4.to_bits() & v4_mask(v4_prefix),
+                            prefix_len: v4_prefix,
+                        }
+                    }
+                    _ => IpCidrInner::V6 {
+                        network: v6.to_bits() & v6_mask(prefix_len),
+                        prefix_len,
+                    },
+                }
+            }
+        };
+
+        Ok(Self(inner))
+    }
+
+    /// Returns `true` if `ip` (after canonicalizing IPv4-mapped IPv6 addresses) matches this
+    /// address or CIDR range.
+    #[must_use]
+    pub const fn contains(&self, ip: IpAddr) -> bool {
+        match (self.0, ip.to_canonical()) {
+            (
+                IpCidrInner::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => (v4.to_bits() & v4_mask(prefix_len)) == network,
+            (
+                IpCidrInner::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => (v6.to_bits() & v6_mask(prefix_len)) == network,
+            (IpCidrInner::V4 { .. }, IpAddr::V6(_)) | (IpCidrInner::V6 { .. }, IpAddr::V4(_)) => {
+                false
+            }
+        }
+    }
+}
+
+impl fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            IpCidrInner::V4 {
+                network,
+                prefix_len,
+            } => write!(f, "{}/{prefix_len}", Ipv4Addr::from_bits(network)),
+            IpCidrInner::V6 {
+                network,
+                prefix_len,
+            } => write!(f, "{}/{prefix_len}", Ipv6Addr::from_bits(network)),
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = ParseIpCidrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for IpCidr {
+    type Error = ParseIpCidrError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+const fn v4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+const fn v6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    }
+}
+
+fn parse_prefix_len(prefix_str: Option<&str>, max: u8) -> Result<u8, ParseIpCidrError> {
+    let Some(raw) = prefix_str else {
+        return Ok(max);
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseIpCidrError::InvalidPrefix {
+            input: raw.to_owned(),
+        });
+    }
+    let prefix = raw
+        .parse::<u8>()
+        .map_err(|_| ParseIpCidrError::InvalidPrefix {
+            input: raw.to_owned(),
+        })?;
+    if prefix > max {
+        return Err(ParseIpCidrError::PrefixOutOfRange { prefix, max });
+    }
+    Ok(prefix)
+}
+
 /// Configuration for reverse-proxy header authentication (e.g., Caddy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyAuthConfig {
@@ -130,6 +325,8 @@ pub struct ProxyAuthConfig {
     pub user_header: HeaderName,
     /// Optional shared secret expected in `X-Ferss-Proxy-Secret`.
     pub secret: Option<ProxySecret>,
+    /// Optional TCP peer IP/CIDR allowlist for trusted reverse proxies.
+    pub trusted_proxies: Option<Vec<IpCidr>>,
     /// Optional allowlist of usernames permitted to access `ferss`.
     pub allowed_users: Option<BTreeSet<Username>>,
     /// Optional admin username authorized for the `/admin` dashboard.
@@ -641,6 +838,20 @@ async fn handle_proxy_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
+    if let Some(allowed_proxies) = &proxy.trusted_proxies
+        && !is_trusted_proxy(
+            req.extensions().get::<ConnectInfo<SocketAddr>>(),
+            allowed_proxies,
+        )
+    {
+        return auth_error_response(
+            &req,
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "request did not originate from a trusted proxy",
+        );
+    }
+
     let path = req.uri().path();
     if matches!(path, "/login" | "/logout") {
         return auth_error_response(
@@ -769,6 +980,10 @@ fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> SingleHeader<'
     }
 }
 
+fn is_trusted_proxy(peer: Option<&ConnectInfo<SocketAddr>>, allowed: &[IpCidr]) -> bool {
+    peer.is_some_and(|ConnectInfo(addr)| allowed.iter().any(|cidr| cidr.contains(addr.ip())))
+}
+
 fn is_cross_site(headers: &HeaderMap) -> bool {
     headers
         .get_all("sec-fetch-site")
@@ -882,6 +1097,148 @@ mod tests {
         assert_eq!(sanitize_next_url(Some("/café")), "/");
         assert_eq!(sanitize_next_url(Some("/space path")), "/");
         assert_eq!(sanitize_next_url(None), "/");
+    }
+
+    #[test]
+    fn ip_cidr_parses_normalizes_and_matches_ipv4_and_ipv6() {
+        let Ok(v4_host) = "10.0.0.2".parse::<IpCidr>() else {
+            panic!("bare IPv4 should parse");
+        };
+        assert_eq!(v4_host.to_string(), "10.0.0.2/32");
+        let Ok(ip_match) = "10.0.0.2".parse::<IpAddr>() else {
+            panic!("IPv4 addr should parse");
+        };
+        let Ok(ip_mapped) = "::ffff:10.0.0.2".parse::<IpAddr>() else {
+            panic!("IPv4-mapped IPv6 addr should parse");
+        };
+        let Ok(ip_other) = "10.0.0.3".parse::<IpAddr>() else {
+            panic!("IPv4 addr should parse");
+        };
+        let Ok(ip_v6) = "fd00::1".parse::<IpAddr>() else {
+            panic!("IPv6 addr should parse");
+        };
+        assert!(v4_host.contains(ip_match));
+        assert!(v4_host.contains(ip_mapped));
+        assert!(!v4_host.contains(ip_other));
+        assert!(!v4_host.contains(ip_v6));
+
+        let Ok(v4_subnet) = "10.0.0.99/24".parse::<IpCidr>() else {
+            panic!("IPv4 CIDR should parse");
+        };
+        assert_eq!(v4_subnet.to_string(), "10.0.0.0/24");
+        assert!(v4_subnet.contains(ip_match));
+        assert!(v4_subnet.contains(ip_mapped));
+
+        let Ok(v4_any) = "192.168.1.1/0".parse::<IpCidr>() else {
+            panic!("IPv4 /0 should parse");
+        };
+        assert_eq!(v4_any.to_string(), "0.0.0.0/0");
+        assert!(v4_any.contains(ip_other));
+        assert!(v4_any.contains(ip_mapped));
+        assert!(!v4_any.contains(ip_v6));
+
+        let Ok(mapped_host) = "::ffff:10.0.0.2".parse::<IpCidr>() else {
+            panic!("IPv4-mapped IPv6 CIDR should parse");
+        };
+        assert_eq!(mapped_host, v4_host);
+
+        let Ok(v6_host) = "::1".parse::<IpCidr>() else {
+            panic!("bare IPv6 should parse");
+        };
+        assert_eq!(v6_host.to_string(), "::1/128");
+        let Ok(loopback_v6) = "::1".parse::<IpAddr>() else {
+            panic!("IPv6 loopback should parse");
+        };
+        assert!(v6_host.contains(loopback_v6));
+        assert!(!v6_host.contains(ip_v6));
+
+        let Ok(v6_subnet) = "fd00:1234::abcd/64".parse::<IpCidr>() else {
+            panic!("IPv6 CIDR should parse");
+        };
+        assert_eq!(v6_subnet.to_string(), "fd00:1234::/64");
+        let Ok(v6_in) = "fd00:1234::99".parse::<IpAddr>() else {
+            panic!("IPv6 addr should parse");
+        };
+        let Ok(v6_out) = "fd00:1235::1".parse::<IpAddr>() else {
+            panic!("IPv6 addr should parse");
+        };
+        assert!(v6_subnet.contains(v6_in));
+        assert!(!v6_subnet.contains(v6_out));
+
+        let Ok(v6_any) = "fd00::1/0".parse::<IpCidr>() else {
+            panic!("IPv6 /0 should parse");
+        };
+        assert_eq!(v6_any.to_string(), "::/0");
+        assert!(v6_any.contains(v6_out));
+        assert!(v6_any.contains(loopback_v6));
+        assert!(!v6_any.contains(ip_match));
+    }
+
+    #[test]
+    fn ip_cidr_canonicalizes_ipv4_mapped_ipv6_prefixes() {
+        let Ok(mapped_host) = "::ffff:10.0.0.2/128".parse::<IpCidr>() else {
+            panic!("IPv4-mapped /128 should parse");
+        };
+        assert_eq!(mapped_host.to_string(), "10.0.0.2/32");
+
+        let Ok(mapped_subnet) = "::ffff:10.0.0.99/120".parse::<IpCidr>() else {
+            panic!("IPv4-mapped /120 should parse");
+        };
+        assert_eq!(mapped_subnet.to_string(), "10.0.0.0/24");
+
+        let Ok(mapped_any) = "::ffff:0:0/96".parse::<IpCidr>() else {
+            panic!("IPv4-mapped /96 should parse");
+        };
+        assert_eq!(mapped_any.to_string(), "0.0.0.0/0");
+
+        let Ok(ip_v4) = "192.0.2.1".parse::<IpAddr>() else {
+            panic!("IPv4 addr should parse");
+        };
+        let Ok(ip_mapped) = "::ffff:192.0.2.1".parse::<IpAddr>() else {
+            panic!("IPv4-mapped IPv6 addr should parse");
+        };
+        let Ok(ip_v6) = "fd00::1".parse::<IpAddr>() else {
+            panic!("IPv6 addr should parse");
+        };
+        assert!(mapped_any.contains(ip_v4));
+        assert!(mapped_any.contains(ip_mapped));
+        assert!(!mapped_any.contains(ip_v6));
+    }
+
+    #[test]
+    fn ip_cidr_rejects_invalid_inputs() {
+        assert_eq!("".parse::<IpCidr>(), Err(ParseIpCidrError::Empty));
+        assert_eq!("   ".parse::<IpCidr>(), Err(ParseIpCidrError::Empty));
+        assert!(matches!(
+            "not-an-ip".parse::<IpCidr>(),
+            Err(ParseIpCidrError::InvalidAddress { .. })
+        ));
+        assert!(matches!(
+            "10.0.0.1/".parse::<IpCidr>(),
+            Err(ParseIpCidrError::InvalidPrefix { .. })
+        ));
+        assert!(matches!(
+            "10.0.0.1/abc".parse::<IpCidr>(),
+            Err(ParseIpCidrError::InvalidPrefix { .. })
+        ));
+        assert!(matches!(
+            "10.0.0.1/+24".parse::<IpCidr>(),
+            Err(ParseIpCidrError::InvalidPrefix { .. })
+        ));
+        assert_eq!(
+            "10.0.0.1/33".parse::<IpCidr>(),
+            Err(ParseIpCidrError::PrefixOutOfRange {
+                prefix: 33,
+                max: 32
+            })
+        );
+        assert_eq!(
+            "fd00::/129".parse::<IpCidr>(),
+            Err(ParseIpCidrError::PrefixOutOfRange {
+                prefix: 129,
+                max: 128
+            })
+        );
     }
 
     #[test]
