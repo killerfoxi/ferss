@@ -4,11 +4,12 @@ pub mod ids;
 pub mod models;
 pub mod text;
 pub mod time;
+pub mod triage;
 pub mod urls;
 
 pub use ids::{
     DeviceId, EntryId, EntryIdentity, EntryUid, EventId, FeedId, FolderId, ParseEntryUidError,
-    ParseIdError,
+    ParseIdError, TriageRuleId,
 };
 pub use models::{
     ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, NewEntry, NewFeed,
@@ -23,4 +24,10 @@ pub use text::{
     ParseFolderNameError, ParseUsernameError, SanitizedHtml, SearchQuery, Username,
 };
 pub use time::{HlcClock, HlcTimestamp, ParseHlcError, UnixMillis};
+pub use triage::{
+    ClassifierStatus, CompiledRegex, ConfidenceOutOfRangeError, ConfidenceScore, FilterState,
+    MAX_RULE_PATTERN_CHARS, MatchField, NewTriageRule, ParseFilterStateError, ParseMatchFieldError,
+    ParseRegexPatternError, ParseRulePatternError, ParseTriageActionError, ReapplyTriageStats,
+    RulePattern, TriageAction, TriageDecision, TriageMatcher, TriageRule, TriageRuleUpdate,
+};
 pub use urls::{ArticleUrl, FeedUrl, ParseUrlError};

@@ -1166,6 +1166,7 @@ dependencies = [
  "dom_smoothie",
  "feed-rs",
  "httpdate",
+ "regex",
  "reqwest",
  "scraper",
  "serde",

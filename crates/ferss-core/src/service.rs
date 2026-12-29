@@ -10,19 +10,21 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::content::{ExtractArticleError, extract_full_article};
 use crate::db::{
-    IngestEntriesError, ListFeedsError, PruneError, QueryStreamError, RecordPollError,
-    SaveFullTextError, Store, SubscribeFeedError, UpdateFeedError, UpdateFeedUrlError,
+    IngestEntriesError, ListFeedsError, ListTriageRulesError, PruneError, QueryStreamError,
+    RecordPollError, SaveFullTextError, Store, SubscribeFeedError, UpdateEntryTriageError,
+    UpdateFeedError, UpdateFeedUrlError,
 };
 use crate::discovery::{DiscoverFeedsError, DiscoveredFeed, discover_feeds};
 use crate::domain::{
-    EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId, NewFeed, PollSuccess,
-    PruneStats, RetentionPolicy, StreamEntry, UnixMillis,
+    ClassifierStatus, EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FilterState, FolderId,
+    NewFeed, PollSuccess, PruneStats, ReapplyTriageStats, RetentionPolicy, StreamEntry, UnixMillis,
 };
 use crate::fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedHttpClient, FeedHttpClientConfig, FetchPageError,
     FetchedFeed, ParseFeedError, parse_feed,
 };
 use crate::poller::{PollerConfig, compute_next_poll_at};
+use crate::triage::{TriageEngine, TriageInput};
 
 const MAX_DUE_BATCH: u32 = 256;
 const POLL_TICK_CAP: Duration = Duration::from_secs(60);
@@ -101,6 +103,9 @@ pub enum RefreshFeedError {
     /// Reading the feed row failed.
     #[error(transparent)]
     LoadFeed(#[from] ListFeedsError),
+    /// Loading active triage rules failed.
+    #[error(transparent)]
+    LoadRules(#[from] ListTriageRulesError),
     /// Ingesting parsed entries failed.
     #[error(transparent)]
     Ingest(#[from] IngestEntriesError),
@@ -152,6 +157,20 @@ pub enum FetchFullTextError {
     Save(#[from] SaveFullTextError),
 }
 
+/// Error returned when reapplying triage rules to existing entries fails.
+#[derive(Debug, Error)]
+pub enum ReapplyTriageError {
+    /// Loading active triage rules failed.
+    #[error(transparent)]
+    LoadRules(#[from] ListTriageRulesError),
+    /// Querying recent entries failed.
+    #[error(transparent)]
+    QueryEntries(#[from] QueryStreamError),
+    /// Persisting an updated entry triage decision failed.
+    #[error(transparent)]
+    UpdateEntry(#[from] UpdateEntryTriageError),
+}
+
 /// Application service coordinating discovery, HTTP polling, sanitization, full-text extraction, and pruning.
 #[derive(Debug)]
 pub struct ReaderService {
@@ -159,12 +178,13 @@ pub struct ReaderService {
     client: FeedHttpClient,
     poller_config: PollerConfig,
     retention: RetentionPolicy,
+    triage: Arc<TriageEngine>,
 }
 
 impl ReaderService {
     /// Creates a new [`ReaderService`] with explicit dependencies and configuration.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         store: Arc<Store>,
         client: FeedHttpClient,
         poller_config: PollerConfig,
@@ -175,7 +195,21 @@ impl ReaderService {
             client,
             poller_config,
             retention,
+            triage: Arc::new(TriageEngine::tier0_only()),
         }
+    }
+
+    /// Replaces the entry triage engine used during polling and rule reapplication.
+    #[must_use]
+    pub fn with_triage(mut self, triage: Arc<TriageEngine>) -> Self {
+        self.triage = triage;
+        self
+    }
+
+    /// Returns the runtime status of the configured triage classifier backend.
+    #[must_use]
+    pub fn triage_status(&self) -> ClassifierStatus {
+        self.triage.status()
     }
 
     /// Creates a [`ReaderService`] using default polling, HTTP, and retention policies.
@@ -384,12 +418,25 @@ impl ReaderService {
             )
             .await?;
 
-        let new_entries: Vec<_> = parsed
-            .entries
-            .into_iter()
-            .map(|entry| entry.into_new_entry(feed.id))
-            .collect();
-        let inserted_ids = self.store.ingest_entries(&new_entries).await?;
+        let rules = self.store.list_triage_rules().await?;
+        let mut triaged_entries = Vec::with_capacity(parsed.entries.len());
+        for entry in parsed.entries {
+            let new_entry = entry.into_new_entry(feed.id);
+            let decision = self
+                .triage
+                .classify(
+                    &rules,
+                    &TriageInput {
+                        feed_id: new_entry.feed_id,
+                        title: &new_entry.title,
+                        plain_text: &new_entry.plain_text,
+                        author: new_entry.author.as_deref(),
+                    },
+                )
+                .await;
+            triaged_entries.push((new_entry, decision));
+        }
+        let inserted_ids = self.store.ingest_triaged_entries(&triaged_entries).await?;
         let entries_added = inserted_ids.len();
 
         let mut full_text_extracted = 0usize;
@@ -576,6 +623,58 @@ impl ReaderService {
             .entry(entry_id)
             .await?
             .ok_or(FetchFullTextError::NotFound { entry_id })
+    }
+
+    /// Re-evaluates all active triage rules against up to `limit` recent entries and persists
+    /// updated classifications.
+    ///
+    /// Newly muted entries are automatically marked read; clearing a prior triage state never
+    /// marks an already-read entry unread (use [`Store::unmute_entry`] for explicit unmuting).
+    ///
+    /// # Errors
+    /// Returns [`ReapplyTriageError`] if loading rules, querying entries, or updating entry triage
+    /// state fails.
+    pub async fn reapply_triage_rules(
+        &self,
+        feed_id: Option<FeedId>,
+        limit: u32,
+    ) -> Result<ReapplyTriageStats, ReapplyTriageError> {
+        let rules = self.store.list_triage_rules().await?;
+        let entries = self.store.recent_entries_for_triage(feed_id, limit).await?;
+        let now = UnixMillis::now();
+        let mut stats = ReapplyTriageStats::default();
+
+        for entry in entries {
+            let decision = self
+                .triage
+                .classify(
+                    &rules,
+                    &TriageInput {
+                        feed_id: entry.feed_id,
+                        title: &entry.title,
+                        plain_text: &entry.plain_text,
+                        author: entry.author.as_deref(),
+                    },
+                )
+                .await;
+            self.store
+                .apply_entry_triage(entry.id, &decision, now)
+                .await?;
+
+            stats.evaluated = stats.evaluated.saturating_add(1);
+            match decision.filter_state {
+                FilterState::Muted => stats.muted = stats.muted.saturating_add(1),
+                FilterState::Highlighted => {
+                    stats.highlighted = stats.highlighted.saturating_add(1);
+                }
+                FilterState::Normal if entry.filter_state != FilterState::Normal => {
+                    stats.cleared = stats.cleared.saturating_add(1);
+                }
+                FilterState::Normal => {}
+            }
+        }
+
+        Ok(stats)
     }
 
     /// Runs retention pruning for read entries using the configured [`RetentionPolicy`].

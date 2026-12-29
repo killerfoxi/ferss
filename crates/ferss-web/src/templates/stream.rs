@@ -75,7 +75,7 @@ pub struct StreamPage<'a> {
 pub fn render(page: &StreamPage<'_>) -> Html {
     let scope = page.header.scope();
     let scope_id = match scope {
-        StreamScope::All => String::new(),
+        StreamScope::All | StreamScope::Filtered => String::new(),
         StreamScope::Folder(id) => id.to_string(),
         StreamScope::Feed(id) => id.to_string(),
     };

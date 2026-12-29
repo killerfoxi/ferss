@@ -1,0 +1,709 @@
+//! Deterministic Tier 0 triage classifier and pluggable async Tier 1/2 semantic scoring interface.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use crate::domain::{
+    ClassifierStatus, ConfidenceScore, FeedId, MatchField, TriageAction, TriageDecision,
+    TriageMatcher, TriageRule,
+};
+
+/// Boxed `Send` future returned by [`SemanticScorer`] implementations.
+pub type SemanticScoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Maximum characters sent to a [`SemanticScorer`] so huge articles do not blow up token limits.
+const MAX_SEMANTIC_TEXT_CHARS: usize = 2_000;
+
+/// Entry text fields evaluated during triage classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriageInput<'a> {
+    /// Parent feed identifier used to scope per-feed rules.
+    pub feed_id: FeedId,
+    /// Entry title.
+    pub title: &'a str,
+    /// Stripped plain-text body.
+    pub plain_text: &'a str,
+    /// Optional author name.
+    pub author: Option<&'a str>,
+}
+
+/// Error returned by a [`SemanticScorer`] backend when scoring criteria fails.
+#[derive(Debug, Error)]
+pub enum SemanticScoreError {
+    /// The configured semantic classifier backend is currently unavailable.
+    #[error("semantic classifier unavailable: {reason}")]
+    Unavailable {
+        /// Human-readable unavailability reason.
+        reason: String,
+    },
+    /// Inference or remote scoring request failed.
+    #[error("semantic classification failed: {reason}")]
+    Inference {
+        /// Human-readable failure message.
+        reason: String,
+    },
+    /// Backend returned a score vector whose length did not match the requested criteria.
+    #[error("semantic classifier returned {actual} scores for {expected} criteria")]
+    LengthMismatch {
+        /// Number of criteria submitted.
+        expected: usize,
+        /// Number of scores returned.
+        actual: usize,
+    },
+}
+
+/// Optional async semantic classifier (local `candle` encoder or remote HTTP decision API).
+///
+/// Implementations score multiple natural-language criteria against a single entry text in one
+/// batched call so multi-rule classification stays fast and cost-effective.
+pub trait SemanticScorer: Send + Sync + fmt::Debug {
+    /// Reports the runtime availability status of this classifier backend.
+    fn status(&self) -> ClassifierStatus;
+
+    /// Scores each criterion in `criteria` against `text`, returning one [`ConfidenceScore`] per
+    /// criterion in the same order.
+    fn score_criteria<'a>(
+        &'a self,
+        text: &'a str,
+        criteria: &'a [&'a str],
+    ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>>;
+}
+
+/// Entry classification engine running deterministic Tier 0 rules first and optionally delegating
+/// unmatched entries to a configured [`SemanticScorer`].
+#[derive(Debug, Default)]
+pub struct TriageEngine {
+    semantic: Option<Arc<dyn SemanticScorer>>,
+}
+
+struct SemanticCandidate<'a> {
+    scope: u8,
+    action: u8,
+    idx: usize,
+    rule: &'a TriageRule,
+    criterion: &'a str,
+    threshold: ConfidenceScore,
+}
+
+impl TriageEngine {
+    /// Creates an engine using only deterministic Tier 0 rules (zero ML dependencies).
+    #[must_use]
+    pub const fn tier0_only() -> Self {
+        Self { semantic: None }
+    }
+
+    /// Creates an engine that runs Tier 0 rules first and falls back to `scorer` for enabled
+    /// semantic rules.
+    #[must_use]
+    pub fn with_semantic_scorer(scorer: Arc<dyn SemanticScorer>) -> Self {
+        Self {
+            semantic: Some(scorer),
+        }
+    }
+
+    /// Returns the runtime status of the configured classifier backend.
+    #[must_use]
+    pub fn status(&self) -> ClassifierStatus {
+        self.semantic
+            .as_ref()
+            .map_or(ClassifierStatus::Disabled, |scorer| scorer.status())
+    }
+
+    /// Evaluates enabled deterministic (non-semantic) rules matching `input.feed_id`.
+    ///
+    /// Priority order:
+    /// 1. Per-feed rules before global rules.
+    /// 2. Within each scope, [`TriageAction::Highlight`] before [`TriageAction::Mute`].
+    /// 3. Original slice order for ties.
+    #[must_use]
+    pub fn evaluate_tier0(rules: &[TriageRule], input: &TriageInput<'_>) -> Option<TriageDecision> {
+        let mut candidates: Vec<(u8, u8, usize, &TriageRule)> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule_applies_to_feed(rule, input.feed_id))
+            .filter(|(_, rule)| !matches!(rule.matcher, TriageMatcher::Semantic { .. }))
+            .map(|(idx, rule)| (scope_rank(rule), action_rank(rule.action), idx, rule))
+            .collect();
+        candidates.sort_by_key(|&(scope, action, idx, _)| (scope, action, idx));
+
+        candidates
+            .into_iter()
+            .find(|(_, _, _, rule)| matches_tier0(&rule.matcher, input))
+            .map(|(_, _, _, rule)| TriageDecision {
+                filter_state: rule.action.filter_state(),
+                relevance_score: None,
+                filter_reason: Some(format!("Rule: {}", rule.name)),
+            })
+    }
+
+    /// Classifies `input` against `rules`, short-circuiting immediately on any Tier 0 match and
+    /// gracefully falling back to [`TriageDecision::normal`] if semantic scoring fails.
+    pub async fn classify(&self, rules: &[TriageRule], input: &TriageInput<'_>) -> TriageDecision {
+        if let Some(decision) = Self::evaluate_tier0(rules, input) {
+            return decision;
+        }
+
+        let Some(scorer) = &self.semantic else {
+            return TriageDecision::normal();
+        };
+
+        let mut semantic_rules: Vec<SemanticCandidate<'_>> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule_applies_to_feed(rule, input.feed_id))
+            .filter_map(|(idx, rule)| match &rule.matcher {
+                TriageMatcher::Semantic {
+                    criterion,
+                    threshold,
+                } => Some(SemanticCandidate {
+                    scope: scope_rank(rule),
+                    action: action_rank(rule.action),
+                    idx,
+                    rule,
+                    criterion: criterion.as_str(),
+                    threshold: *threshold,
+                }),
+                TriageMatcher::Keyword { .. }
+                | TriageMatcher::Regex { .. }
+                | TriageMatcher::Author { .. } => None,
+            })
+            .collect();
+        if semantic_rules.is_empty() {
+            return TriageDecision::normal();
+        }
+        let text = build_semantic_text(input);
+        if text.is_empty() {
+            return TriageDecision::normal();
+        }
+        semantic_rules.sort_by_key(|c| (c.scope, c.action, c.idx));
+
+        let criteria: Vec<&str> = semantic_rules.iter().map(|c| c.criterion).collect();
+
+        let Ok(predictions) = scorer.score_criteria(&text, &criteria).await else {
+            // Semantic classifier errors must never break feed polling or triage reapplication.
+            return TriageDecision::normal();
+        };
+        if predictions.len() != semantic_rules.len() {
+            return TriageDecision::normal();
+        }
+
+        semantic_rules
+            .into_iter()
+            .zip(predictions)
+            .find(|(candidate, score)| *score >= candidate.threshold)
+            .map_or_else(TriageDecision::normal, |(candidate, score)| {
+                TriageDecision {
+                    filter_state: candidate.rule.action.filter_state(),
+                    relevance_score: Some(score),
+                    filter_reason: Some(format!(
+                        "Topic: {} ({}%)",
+                        candidate.rule.name,
+                        score.as_percent()
+                    )),
+                }
+            })
+    }
+}
+
+fn rule_applies_to_feed(rule: &TriageRule, feed_id: FeedId) -> bool {
+    rule.enabled && rule.feed_id.is_none_or(|scoped_id| scoped_id == feed_id)
+}
+
+const fn scope_rank(rule: &TriageRule) -> u8 {
+    if rule.feed_id.is_some() { 0 } else { 1 }
+}
+
+const fn action_rank(action: TriageAction) -> u8 {
+    match action {
+        TriageAction::Highlight => 0,
+        TriageAction::Mute => 1,
+    }
+}
+
+fn build_semantic_text(input: &TriageInput<'_>) -> String {
+    let title = input.title.trim();
+    let body = input.plain_text.trim();
+    if title.is_empty() {
+        truncate_chars(body, MAX_SEMANTIC_TEXT_CHARS).to_owned()
+    } else if body.is_empty() {
+        truncate_chars(title, MAX_SEMANTIC_TEXT_CHARS).to_owned()
+    } else {
+        let title_part = truncate_chars(title, MAX_SEMANTIC_TEXT_CHARS);
+        let title_chars = title_part.chars().count();
+        let remaining = MAX_SEMANTIC_TEXT_CHARS.saturating_sub(title_chars.saturating_add(2));
+        if remaining == 0 {
+            title_part.to_owned()
+        } else {
+            format!("{title_part}\n\n{}", truncate_chars(body, remaining))
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    text.char_indices()
+        .nth(max_chars)
+        .map_or(text, |(byte_idx, _)| &text[..byte_idx])
+}
+
+fn non_empty_author(author: Option<&str>) -> Option<&str> {
+    author.map(str::trim).filter(|a| !a.is_empty())
+}
+
+fn matches_tier0(matcher: &TriageMatcher, input: &TriageInput<'_>) -> bool {
+    match matcher {
+        TriageMatcher::Keyword { pattern, field } => {
+            matches_field(*field, input, |text| contains_ci(text, pattern.as_str()))
+        }
+        TriageMatcher::Regex { pattern, field } => {
+            matches_field(*field, input, |text| pattern.is_match(text))
+        }
+        TriageMatcher::Author { pattern } => non_empty_author(input.author)
+            .is_some_and(|author| contains_ci(author, pattern.as_str())),
+        TriageMatcher::Semantic { .. } => false,
+    }
+}
+
+fn matches_field(
+    field: MatchField,
+    input: &TriageInput<'_>,
+    predicate: impl Fn(&str) -> bool,
+) -> bool {
+    match field {
+        MatchField::Title => predicate(input.title),
+        MatchField::Body => predicate(input.plain_text),
+        MatchField::Author => non_empty_author(input.author).is_some_and(predicate),
+        MatchField::Any => {
+            predicate(input.title)
+                || predicate(input.plain_text)
+                || non_empty_author(input.author).is_some_and(predicate)
+        }
+    }
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle_bytes = needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::domain::{CompiledRegex, FilterState, RulePattern, TriageRuleId, UnixMillis};
+
+    fn make_rule(
+        feed_id: Option<FeedId>,
+        name: &str,
+        action: TriageAction,
+        matcher: TriageMatcher,
+        enabled: bool,
+    ) -> Result<TriageRule, Box<dyn std::error::Error>> {
+        let now = UnixMillis::from_millis(1_000);
+        Ok(TriageRule {
+            id: TriageRuleId::new(),
+            feed_id,
+            name: RulePattern::parse(name)?,
+            action,
+            matcher,
+            enabled,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    #[derive(Debug)]
+    struct MockScorer {
+        calls: AtomicUsize,
+        result: Result<Vec<f32>, &'static str>,
+    }
+
+    impl SemanticScorer for MockScorer {
+        fn status(&self) -> ClassifierStatus {
+            ClassifierStatus::LocalCpu {
+                model: "mock-encoder".to_owned(),
+            }
+        }
+
+        fn score_criteria<'a>(
+            &'a self,
+            _text: &'a str,
+            _criteria: &'a [&'a str],
+        ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let outcome = match &self.result {
+                Ok(values) => values
+                    .iter()
+                    .map(|&v| ConfidenceScore::new(v))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| SemanticScoreError::Inference {
+                        reason: err.to_string(),
+                    }),
+                Err(msg) => Err(SemanticScoreError::Unavailable {
+                    reason: (*msg).to_owned(),
+                }),
+            };
+            Box::pin(async move { outcome })
+        }
+    }
+
+    #[test]
+    fn tier0_priority_per_feed_before_global_and_highlight_before_mute()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_a = FeedId::new();
+        let feed_b = FeedId::new();
+
+        let global_mute = make_rule(
+            None,
+            "Global Mute Rust",
+            TriageAction::Mute,
+            TriageMatcher::Keyword {
+                pattern: RulePattern::parse("rust")?,
+                field: MatchField::Any,
+            },
+            true,
+        )?;
+        let global_highlight = make_rule(
+            None,
+            "Global Highlight Rust",
+            TriageAction::Highlight,
+            TriageMatcher::Keyword {
+                pattern: RulePattern::parse("rust")?,
+                field: MatchField::Title,
+            },
+            true,
+        )?;
+        let feed_mute = make_rule(
+            Some(feed_a),
+            "Feed A Mute",
+            TriageAction::Mute,
+            TriageMatcher::Regex {
+                pattern: CompiledRegex::parse(r"rust\s+1\.\d+")?,
+                field: MatchField::Title,
+            },
+            true,
+        )?;
+        let disabled_feed_highlight = make_rule(
+            Some(feed_a),
+            "Disabled Highlight",
+            TriageAction::Highlight,
+            TriageMatcher::Author {
+                pattern: RulePattern::parse("alice")?,
+            },
+            false,
+        )?;
+
+        let rules = vec![
+            global_mute,
+            global_highlight,
+            feed_mute,
+            disabled_feed_highlight,
+        ];
+        let input_a = TriageInput {
+            feed_id: feed_a,
+            title: "Rust 1.88 release notes",
+            plain_text: "Details about the compiler.",
+            author: Some("Alice"),
+        };
+        let decision_a = TriageEngine::evaluate_tier0(&rules, &input_a).ok_or("expected match")?;
+        assert_eq!(decision_a.filter_state, FilterState::Muted);
+        assert_eq!(
+            decision_a.filter_reason.as_deref(),
+            Some("Rule: Feed A Mute")
+        );
+
+        let input_b = TriageInput {
+            feed_id: feed_b,
+            title: "Rust 1.88 release notes",
+            plain_text: "Details about the compiler.",
+            author: None,
+        };
+        let decision_b = TriageEngine::evaluate_tier0(&rules, &input_b).ok_or("expected match")?;
+        assert_eq!(decision_b.filter_state, FilterState::Highlighted);
+        assert_eq!(
+            decision_b.filter_reason.as_deref(),
+            Some("Rule: Global Highlight Rust")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tier0_matches_across_fields_and_unicode_case() -> Result<(), Box<dyn std::error::Error>> {
+        let feed_id = FeedId::new();
+        let author_rule = make_rule(
+            None,
+            "Sponsored Author",
+            TriageAction::Mute,
+            TriageMatcher::Author {
+                pattern: RulePattern::parse("büro")?,
+            },
+            true,
+        )?;
+        let body_rule = make_rule(
+            None,
+            "Body Only",
+            TriageAction::Highlight,
+            TriageMatcher::Keyword {
+                pattern: RulePattern::parse("allocator")?,
+                field: MatchField::Body,
+            },
+            true,
+        )?;
+        let rules = vec![author_rule, body_rule];
+
+        let author_hit = TriageInput {
+            feed_id,
+            title: "Unrelated title",
+            plain_text: "Unrelated body",
+            author: Some("BÜRO Editorial"),
+        };
+        assert_eq!(
+            TriageEngine::evaluate_tier0(&rules, &author_hit).map(|d| d.filter_state),
+            Some(FilterState::Muted)
+        );
+
+        let title_only = TriageInput {
+            feed_id,
+            title: "Allocator deep dive",
+            plain_text: "Nothing matches here.",
+            author: None,
+        };
+        assert!(TriageEngine::evaluate_tier0(&rules, &title_only).is_none());
+
+        let body_hit = TriageInput {
+            feed_id,
+            title: "Memory notes",
+            plain_text: "Custom Allocator benchmarks.",
+            author: None,
+        };
+        assert_eq!(
+            TriageEngine::evaluate_tier0(&rules, &body_hit).map(|d| d.filter_state),
+            Some(FilterState::Highlighted)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tier0_short_circuits_semantic_scorer_and_batches_criteria()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_id = FeedId::new();
+        let tier0 = make_rule(
+            None,
+            "Exact Match",
+            TriageAction::Highlight,
+            TriageMatcher::Keyword {
+                pattern: RulePattern::parse("kernel")?,
+                field: MatchField::Title,
+            },
+            true,
+        )?;
+        let sem_mute = make_rule(
+            None,
+            "Crypto Promo",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("cryptocurrency promotion")?,
+                threshold: ConfidenceScore::new(0.75)?,
+            },
+            true,
+        )?;
+        let sem_highlight = make_rule(
+            None,
+            "Systems",
+            TriageAction::Highlight,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("systems programming")?,
+                threshold: ConfidenceScore::new(0.70)?,
+            },
+            true,
+        )?;
+        let rules = vec![tier0, sem_mute, sem_highlight];
+
+        let scorer = Arc::new(MockScorer {
+            calls: AtomicUsize::new(0),
+            result: Ok(vec![0.82, 0.91]),
+        });
+        let engine =
+            TriageEngine::with_semantic_scorer(Arc::clone(&scorer) as Arc<dyn SemanticScorer>);
+        assert_eq!(
+            engine.status(),
+            ClassifierStatus::LocalCpu {
+                model: "mock-encoder".to_owned(),
+            }
+        );
+
+        // Tier 0 match must not invoke semantic scorer at all.
+        let hit_tier0 = engine
+            .classify(
+                &rules,
+                &TriageInput {
+                    feed_id,
+                    title: "Linux Kernel 7.0",
+                    plain_text: "Notes",
+                    author: None,
+                },
+            )
+            .await;
+        assert_eq!(hit_tier0.filter_state, FilterState::Highlighted);
+        assert_eq!(hit_tier0.relevance_score, None);
+        assert_eq!(scorer.calls.load(Ordering::SeqCst), 0);
+
+        // Unmatched Tier 0 invokes semantic scorer once for both criteria and prefers Highlight over Mute.
+        let hit_sem = engine
+            .classify(
+                &rules,
+                &TriageInput {
+                    feed_id,
+                    title: "Lock-free ring buffers",
+                    plain_text: "Deep systems talk",
+                    author: None,
+                },
+            )
+            .await;
+        assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hit_sem.filter_state, FilterState::Highlighted);
+        assert_eq!(hit_sem.relevance_score, Some(ConfidenceScore::new(0.82)?));
+        assert_eq!(
+            hit_sem.filter_reason.as_deref(),
+            Some("Topic: Systems (82%)")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn semantic_scorer_error_degrades_gracefully_to_normal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_id = FeedId::new();
+        let rule = make_rule(
+            None,
+            "Flaky Topic",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("press release")?,
+                threshold: ConfidenceScore::DEFAULT_THRESHOLD,
+            },
+            true,
+        )?;
+        let scorer = Arc::new(MockScorer {
+            calls: AtomicUsize::new(0),
+            result: Err("model crashed"),
+        });
+        let engine = TriageEngine::with_semantic_scorer(scorer);
+        let decision = engine
+            .classify(
+                &[rule],
+                &TriageInput {
+                    feed_id,
+                    title: "Company announces partnership",
+                    plain_text: "Press text",
+                    author: None,
+                },
+            )
+            .await;
+        assert_eq!(decision, TriageDecision::normal());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn semantic_text_truncates_on_char_boundary_and_skips_empty_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_id = FeedId::new();
+        let long_body = "é".repeat(MAX_SEMANTIC_TEXT_CHARS + 500);
+        let composed = build_semantic_text(&TriageInput {
+            feed_id,
+            title: "  Headline  ",
+            plain_text: &long_body,
+            author: Some("   "),
+        });
+        assert!(composed.starts_with("Headline\n\n"));
+        assert_eq!(composed.chars().count(), MAX_SEMANTIC_TEXT_CHARS);
+
+        assert_eq!(
+            build_semantic_text(&TriageInput {
+                feed_id,
+                title: "  Only Title  ",
+                plain_text: "   ",
+                author: None,
+            }),
+            "Only Title"
+        );
+        assert_eq!(
+            build_semantic_text(&TriageInput {
+                feed_id,
+                title: "  ",
+                plain_text: "  Only Body  ",
+                author: Some(""),
+            }),
+            "Only Body"
+        );
+
+        let rule = make_rule(
+            None,
+            "Topic",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("marketing")?,
+                threshold: ConfidenceScore::DEFAULT_THRESHOLD,
+            },
+            true,
+        )?;
+        let scorer = Arc::new(MockScorer {
+            calls: AtomicUsize::new(0),
+            result: Ok(vec![0.99]),
+        });
+        let engine =
+            TriageEngine::with_semantic_scorer(Arc::clone(&scorer) as Arc<dyn SemanticScorer>);
+        let decision = engine
+            .classify(
+                &[rule],
+                &TriageInput {
+                    feed_id,
+                    title: "   ",
+                    plain_text: "",
+                    author: Some(""),
+                },
+            )
+            .await;
+        assert_eq!(decision, TriageDecision::normal());
+        assert_eq!(scorer.calls.load(Ordering::SeqCst), 0);
+
+        // Blank author must not trigger a regex matching empty strings.
+        let empty_author_rule = make_rule(
+            None,
+            "Empty Author",
+            TriageAction::Mute,
+            TriageMatcher::Regex {
+                pattern: CompiledRegex::parse("^$")?,
+                field: MatchField::Author,
+            },
+            true,
+        )?;
+        assert!(
+            TriageEngine::evaluate_tier0(
+                &[empty_author_rule],
+                &TriageInput {
+                    feed_id,
+                    title: "Post",
+                    plain_text: "Body",
+                    author: Some("   "),
+                },
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+}

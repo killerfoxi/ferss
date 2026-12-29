@@ -105,6 +105,13 @@ define_uuid_id!(
     Uuid::new_v4()
 );
 
+define_uuid_id!(
+    /// Unique identifier for an entry triage rule.
+    TriageRuleId,
+    "Generates a new time-ordered `UUIDv7` identifier.",
+    Uuid::now_v7()
+);
+
 /// Error returned when parsing a stored [`EntryUid`] fails.
 #[derive(Debug, Error)]
 #[error("invalid entry UID '{input}': expected 64 lowercase hexadecimal characters")]

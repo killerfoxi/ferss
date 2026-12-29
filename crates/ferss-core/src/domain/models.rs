@@ -5,9 +5,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::ids::{DeviceId, EntryId, EntryUid, EventId, FeedId, FolderId};
+use super::ids::{DeviceId, EntryId, EntryUid, EventId, FeedId, FolderId, TriageRuleId};
 use super::text::{FeedTitle, FolderName, SanitizedHtml};
 use super::time::{HlcTimestamp, UnixMillis};
+use super::triage::{ConfidenceScore, FilterState, RulePattern, TriageAction, TriageMatcher};
 use super::urls::{ArticleUrl, FeedUrl};
 
 /// A user-defined folder grouping feeds in the sidebar.
@@ -207,6 +208,12 @@ pub struct StreamEntry {
     pub read_state: ReadState,
     /// `true` when `!read_state.is_read() && fetched_at > last_visit_at`.
     pub is_new: bool,
+    /// Triage filter state (`Normal`, `Muted`, or `Highlighted`).
+    pub filter_state: FilterState,
+    /// Optional confidence score produced by semantic triage.
+    pub relevance_score: Option<ConfidenceScore>,
+    /// Optional human-readable explanation of why triage classified this entry.
+    pub filter_reason: Option<String>,
     /// Last modification timestamp.
     pub updated_at: UnixMillis,
 }
@@ -255,6 +262,8 @@ pub struct SidebarSummary {
     pub total_unread: u64,
     /// Total new entries since `last_visit_at` across all feeds.
     pub total_new: u64,
+    /// Total muted entries currently surfaced in the Filtered audit stream.
+    pub total_filtered: u64,
     /// Folders with their nested feeds.
     pub folders: Vec<FolderOverview>,
     /// Feeds not assigned to any folder.
@@ -270,6 +279,8 @@ pub enum StreamScope {
     Folder(FolderId),
     /// A single subscribed feed.
     Feed(FeedId),
+    /// Entries muted by triage rules (audit view).
+    Filtered,
 }
 
 /// Filter for entry read state.
@@ -578,6 +589,8 @@ pub enum SyncEntityType {
     Folder,
     /// Entry read/unread state transitions.
     EntryState,
+    /// Entry triage rule definitions.
+    TriageRule,
 }
 
 /// Error returned when parsing a [`SyncEntityType`] string fails.
@@ -596,6 +609,7 @@ impl SyncEntityType {
             Self::Feed => "feed",
             Self::Folder => "folder",
             Self::EntryState => "entry_state",
+            Self::TriageRule => "triage_rule",
         }
     }
 }
@@ -608,6 +622,7 @@ impl FromStr for SyncEntityType {
             "feed" => Ok(Self::Feed),
             "folder" => Ok(Self::Folder),
             "entry_state" => Ok(Self::EntryState),
+            "triage_rule" => Ok(Self::TriageRule),
             _ => Err(ParseSyncEntityTypeError {
                 value: s.to_owned(),
             }),
@@ -682,6 +697,34 @@ pub enum SyncOp {
         /// Timestamp when marked read.
         read_at: UnixMillis,
     },
+    /// User created or updated a triage rule.
+    UpsertTriageRule {
+        /// Rule identifier.
+        rule_id: TriageRuleId,
+        /// Optional feed scope (`None` for global rules).
+        feed_id: Option<FeedId>,
+        /// Human-readable rule name.
+        name: RulePattern,
+        /// Rule action (`Mute` or `Highlight`).
+        action: TriageAction,
+        /// Matcher predicate.
+        matcher: TriageMatcher,
+        /// Whether the rule is enabled.
+        enabled: bool,
+    },
+    /// User deleted a triage rule (tombstone).
+    DeleteTriageRule,
+    /// Triage state updated for an entry (by rule evaluation or manual unmute).
+    UpdateEntryTriage {
+        /// Deterministic cross-device entry UID.
+        entry_uid: EntryUid,
+        /// Resulting filter state.
+        filter_state: FilterState,
+        /// Optional semantic confidence score.
+        relevance_score: Option<ConfidenceScore>,
+        /// Optional human-readable reason.
+        filter_reason: Option<String>,
+    },
 }
 
 impl SyncOp {
@@ -699,6 +742,9 @@ impl SyncOp {
             Self::MarkRead { .. } => "mark_read",
             Self::MarkUnread { .. } => "mark_unread",
             Self::MarkAllReadBefore { .. } => "mark_all_read_before",
+            Self::UpsertTriageRule { .. } => "upsert_triage_rule",
+            Self::DeleteTriageRule => "delete_triage_rule",
+            Self::UpdateEntryTriage { .. } => "update_entry_triage",
         }
     }
 }

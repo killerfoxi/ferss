@@ -24,6 +24,7 @@ pub fn scope_path(scope: StreamScope) -> String {
         StreamScope::All => "/stream/all".to_owned(),
         StreamScope::Folder(id) => format!("/stream/folder/{id}"),
         StreamScope::Feed(id) => format!("/stream/feed/{id}"),
+        StreamScope::Filtered => "/stream/filtered".to_owned(),
     }
 }
 
@@ -51,6 +52,7 @@ pub const fn scope_kind(scope: StreamScope) -> &'static str {
         StreamScope::All => "all",
         StreamScope::Folder(_) => "folder",
         StreamScope::Feed(_) => "feed",
+        StreamScope::Filtered => "filtered",
     }
 }
 
@@ -61,6 +63,7 @@ pub fn scope_spec(scope: StreamScope) -> String {
         StreamScope::All => "all".to_owned(),
         StreamScope::Folder(id) => format!("folder:{id}"),
         StreamScope::Feed(id) => format!("feed:{id}"),
+        StreamScope::Filtered => "filtered".to_owned(),
     }
 }
 

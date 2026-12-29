@@ -6,10 +6,13 @@ use thiserror::Error;
 use turso::{Row, Value};
 
 use crate::domain::{
-    ArticleUrl, DeviceId, EntryId, EntryUid, EventId, Feed, FeedId, FeedTitle, FeedUrl, Folder,
-    FolderId, FolderName, HlcTimestamp, ParseEntryUidError, ParseFeedTitleError,
-    ParseFolderNameError, ParseHlcError, ParseIdError, ParseSyncEntityTypeError, ParseUrlError,
-    ReadState, SanitizedHtml, StreamEntry, SyncEntityType, SyncEvent, SyncOp, UnixMillis,
+    ArticleUrl, ConfidenceOutOfRangeError, ConfidenceScore, DeviceId, EntryId, EntryUid, EventId,
+    Feed, FeedId, FeedTitle, FeedUrl, FilterState, Folder, FolderId, FolderName, HlcTimestamp,
+    ParseEntryUidError, ParseFeedTitleError, ParseFilterStateError, ParseFolderNameError,
+    ParseHlcError, ParseIdError, ParseRulePatternError, ParseSyncEntityTypeError,
+    ParseTriageActionError, ParseUrlError, ReadState, RulePattern, SanitizedHtml, StreamEntry,
+    SyncEntityType, SyncEvent, SyncOp, TriageAction, TriageMatcher, TriageRule, TriageRuleId,
+    UnixMillis,
 };
 
 /// Error returned when a database row contains an unexpected column type or invalid domain value.
@@ -102,6 +105,33 @@ pub enum RowDecodeError {
     /// `sync_events.payload_json` failed to deserialize into [`SyncOp`].
     #[error("failed to deserialize sync event payload")]
     InvalidSyncPayload(#[source] serde_json::Error),
+    /// `entries.filter_state` contained an unrecognized value.
+    #[error(transparent)]
+    InvalidFilterState(#[from] ParseFilterStateError),
+    /// `entries.relevance_score` was non-finite or outside `0.0..=1.0`.
+    #[error("column '{column}' contains an invalid confidence score")]
+    InvalidConfidence {
+        /// Logical column name.
+        column: &'static str,
+        /// Underlying bounds error.
+        #[source]
+        source: ConfidenceOutOfRangeError,
+    },
+    /// `triage_rules.name` failed validation.
+    #[error("column '{column}' contains an invalid rule name")]
+    InvalidRulePattern {
+        /// Logical column name.
+        column: &'static str,
+        /// Underlying parse error.
+        #[source]
+        source: ParseRulePatternError,
+    },
+    /// `triage_rules.action` contained an unrecognized value.
+    #[error(transparent)]
+    InvalidTriageAction(#[from] ParseTriageActionError),
+    /// `triage_rules.matcher_json` failed to deserialize into [`TriageMatcher`].
+    #[error("failed to deserialize triage rule matcher")]
+    InvalidTriageMatcher(#[source] serde_json::Error),
 }
 
 const fn value_type_name(val: &Value) -> &'static str {
@@ -199,6 +229,36 @@ pub fn opt_millis(
     column: &'static str,
 ) -> Result<Option<UnixMillis>, RowDecodeError> {
     Ok(opt_integer(row, idx, column)?.map(UnixMillis::from_millis))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "SQLite REAL stores IEEE 754 f64; confidence scores are normalized to 0.0..=1.0 f32"
+)]
+pub fn opt_confidence(
+    row: &Row,
+    idx: usize,
+    column: &'static str,
+) -> Result<Option<ConfidenceScore>, RowDecodeError> {
+    let value = row
+        .get_value(idx)
+        .map_err(|source| RowDecodeError::ColumnRead { column, source })?;
+    let raw = match value {
+        Value::Null => return Ok(None),
+        Value::Real(v) => v as f32,
+        Value::Integer(n) => n as f32,
+        other => {
+            return Err(RowDecodeError::TypeMismatch {
+                column,
+                expected: "REAL or NULL",
+                actual: value_type_name(&other),
+            });
+        }
+    };
+    ConfidenceScore::new(raw)
+        .map(Some)
+        .map_err(|source| RowDecodeError::InvalidConfidence { column, source })
 }
 
 pub fn parse_id<T: FromStr<Err = ParseIdError>>(
@@ -313,7 +373,8 @@ pub fn decode_feed(row: &Row) -> Result<Feed, RowDecodeError> {
 pub const STREAM_ENTRY_COLUMNS: &str = "e.id, e.entry_uid, e.feed_id, \
      COALESCE(f.custom_title, f.title), e.guid, e.url, e.title, e.author, \
      e.summary_html, e.content_html, e.full_text_html, e.plain_text, \
-     e.published_at, e.fetched_at, e.is_read, e.read_at, e.updated_at";
+     e.published_at, e.fetched_at, e.is_read, e.read_at, e.filter_state, \
+     e.relevance_score, e.filter_reason, e.updated_at";
 
 pub fn decode_stream_entry(
     row: &Row,
@@ -329,6 +390,9 @@ pub fn decode_stream_entry(
             return Err(RowDecodeError::InvalidReadState { is_read, read_at });
         }
     };
+    let filter_state = text(row, 16, "entries.filter_state")?.parse::<FilterState>()?;
+    let relevance_score = opt_confidence(row, 17, "entries.relevance_score")?;
+    let filter_reason = opt_text(row, 18, "entries.filter_reason")?;
 
     Ok(StreamEntry {
         id: parse_id::<EntryId>(row, 0, "entries.id")?,
@@ -358,7 +422,35 @@ pub fn decode_stream_entry(
         fetched_at,
         read_state,
         is_new: !read_state.is_read() && fetched_at > last_visit_at,
-        updated_at: millis(row, 16, "entries.updated_at")?,
+        filter_state,
+        relevance_score,
+        filter_reason,
+        updated_at: millis(row, 19, "entries.updated_at")?,
+    })
+}
+
+pub const TRIAGE_RULE_COLUMNS: &str =
+    "id, feed_id, name, action, matcher_json, enabled, created_at, updated_at";
+
+pub fn decode_triage_rule(row: &Row) -> Result<TriageRule, RowDecodeError> {
+    let matcher_json = text(row, 4, "triage_rules.matcher_json")?;
+    let matcher = serde_json::from_str::<TriageMatcher>(&matcher_json)
+        .map_err(RowDecodeError::InvalidTriageMatcher)?;
+
+    Ok(TriageRule {
+        id: parse_id::<TriageRuleId>(row, 0, "triage_rules.id")?,
+        feed_id: parse_opt_id::<FeedId>(row, 1, "triage_rules.feed_id")?,
+        name: text(row, 2, "triage_rules.name")?
+            .parse::<RulePattern>()
+            .map_err(|source| RowDecodeError::InvalidRulePattern {
+                column: "triage_rules.name",
+                source,
+            })?,
+        action: text(row, 3, "triage_rules.action")?.parse::<TriageAction>()?,
+        matcher,
+        enabled: flag(row, 5, "triage_rules.enabled")?,
+        created_at: millis(row, 6, "triage_rules.created_at")?,
+        updated_at: millis(row, 7, "triage_rules.updated_at")?,
     })
 }
 

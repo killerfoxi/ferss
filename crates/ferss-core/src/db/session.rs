@@ -194,7 +194,8 @@ impl Store {
             "SELECT {},
                     COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.is_read = 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.is_read = 0 AND e.fetched_at > ?1 THEN 1 ELSE 0 END), 0),
-                    COUNT(e.id)
+                    COUNT(e.id),
+                    COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.filter_state = 'muted' THEN 1 ELSE 0 END), 0)
              FROM feeds f
              LEFT JOIN entries e ON e.feed_id = f.id
              WHERE f.deleted_at IS NULL
@@ -211,14 +212,17 @@ impl Store {
         let mut uncategorized = Vec::new();
         let mut total_unread = 0u64;
         let mut total_new = 0u64;
+        let mut total_filtered = 0u64;
 
         while let Some(row) = feed_rows.next().await? {
             let feed = rows::decode_feed(&row)?;
             let unread_count = rows::unsigned(&row, 17, "unread_count")?;
             let new_count = rows::unsigned(&row, 18, "new_count")?;
             let total_count = rows::unsigned(&row, 19, "total_count")?;
+            let filtered_count = rows::unsigned(&row, 20, "filtered_count")?;
             total_unread = total_unread.saturating_add(unread_count);
             total_new = total_new.saturating_add(new_count);
+            total_filtered = total_filtered.saturating_add(filtered_count);
 
             let overview = FeedOverview {
                 feed,
@@ -244,6 +248,7 @@ impl Store {
         Ok(SidebarSummary {
             total_unread,
             total_new,
+            total_filtered,
             folders,
             uncategorized,
         })

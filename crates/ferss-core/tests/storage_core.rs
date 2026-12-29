@@ -1162,3 +1162,388 @@ async fn clear_all_entries_empties_entries_tombstones_search_and_resets_validato
     assert_eq!(store.ingest_entries(&[old_entry]).await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn triage_rule_crud_soft_delete_and_sync_events_persist() -> TestResult {
+    use ferss_core::{
+        CompiledRegex, ConfidenceScore, MatchField, NewTriageRule, RulePattern, TriageAction,
+        TriageMatcher, TriageRuleUpdate,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (t0, t1, t2, t3) = (
+        UnixMillis::from_millis(10_000),
+        UnixMillis::from_millis(11_000),
+        UnixMillis::from_millis(12_000),
+        UnixMillis::from_millis(13_000),
+    );
+    let rule_id = {
+        let store = Store::open_local(dir.path()).await?;
+        let (_, feed) = subscribe(
+            &store,
+            "https://triage.example/feed.xml",
+            "Triage Feed",
+            None,
+            t0,
+        )
+        .await?;
+        let kw = NewTriageRule {
+            feed_id: Some(feed.id),
+            name: RulePattern::parse("Mute Sponsors")?,
+            action: TriageAction::Mute,
+            matcher: TriageMatcher::Keyword {
+                pattern: RulePattern::parse("sponsored")?,
+                field: MatchField::Title,
+            },
+            enabled: true,
+        };
+        let created = store.create_triage_rule(kw, t0).await?;
+        assert_eq!(store.triage_rule(created.id).await?, Some(created.clone()));
+        let upd = TriageRuleUpdate {
+            name: RulePattern::parse("Highlight Rust")?,
+            feed_id: None,
+            action: TriageAction::Highlight,
+            matcher: TriageMatcher::Regex {
+                pattern: CompiledRegex::parse(r"\brust\b")?,
+                field: MatchField::Any,
+            },
+            enabled: true,
+        };
+        let updated = store.update_triage_rule(created.id, upd, t1).await?;
+        assert_eq!(
+            (updated.feed_id, updated.action, updated.created_at),
+            (None, TriageAction::Highlight, t0)
+        );
+        assert!(
+            !store
+                .set_triage_rule_enabled(created.id, false, t2)
+                .await?
+                .enabled
+        );
+        let sem = NewTriageRule {
+            feed_id: None,
+            name: RulePattern::parse("Deep Systems")?,
+            action: TriageAction::Highlight,
+            matcher: TriageMatcher::Semantic {
+                criterion: RulePattern::parse("low-level systems engineering")?,
+                threshold: ConfidenceScore::new(0.82)?,
+            },
+            enabled: true,
+        };
+        assert!(
+            store
+                .triage_rule(store.create_triage_rule(sem, t2).await?.id)
+                .await?
+                .is_some()
+        );
+        store.delete_triage_rule(created.id, t3).await?;
+        created.id
+    };
+
+    let reopened = Store::open_local(dir.path()).await?;
+    assert!(reopened.triage_rule(rule_id).await?.is_none());
+    let rules = reopened.list_triage_rules().await?;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].name.as_str(), "Deep Systems");
+    let triage_ops: Vec<&str> = reopened
+        .list_unsynced_events(50)
+        .await?
+        .into_iter()
+        .filter(|e| e.entity_type == SyncEntityType::TriageRule)
+        .map(|e| e.op.op_name())
+        .collect();
+    assert_eq!(
+        triage_ops,
+        vec![
+            "upsert_triage_rule",
+            "upsert_triage_rule",
+            "upsert_triage_rule",
+            "upsert_triage_rule",
+            "delete_triage_rule",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn triage_rule_rejects_missing_or_deleted_feed() -> TestResult {
+    use ferss_core::{
+        CreateTriageRuleError, MatchField, NewTriageRule, RulePattern, TriageAction, TriageMatcher,
+        TriageRuleUpdate, UpdateTriageRuleError,
+    };
+
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(10_000);
+    let (_, feed) = subscribe(
+        &store,
+        "https://missing-feed.example/feed.xml",
+        "Feed",
+        None,
+        t0,
+    )
+    .await?;
+    let kw = |name: &str| {
+        Ok::<_, ferss_core::ParseRulePatternError>(TriageMatcher::Keyword {
+            pattern: RulePattern::parse(name)?,
+            field: MatchField::Title,
+        })
+    };
+    let global = store
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: None,
+                name: RulePattern::parse("Global")?,
+                action: TriageAction::Mute,
+                matcher: kw("ads")?,
+                enabled: true,
+            },
+            t0,
+        )
+        .await?;
+
+    let missing_feed = FeedId::new();
+    let create_missing = store
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: Some(missing_feed),
+                name: RulePattern::parse("Orphan")?,
+                action: TriageAction::Mute,
+                matcher: kw("ads")?,
+                enabled: true,
+            },
+            t0,
+        )
+        .await;
+    assert!(matches!(
+        create_missing,
+        Err(CreateTriageRuleError::FeedNotFound { feed_id }) if feed_id == missing_feed
+    ));
+
+    store.unsubscribe_feed(feed.id, t0).await?;
+    let update_deleted = store
+        .update_triage_rule(
+            global.id,
+            TriageRuleUpdate {
+                name: RulePattern::parse("Scoped")?,
+                feed_id: Some(feed.id),
+                action: TriageAction::Mute,
+                matcher: kw("ads")?,
+                enabled: true,
+            },
+            t0,
+        )
+        .await;
+    assert!(matches!(
+        update_deleted,
+        Err(UpdateTriageRuleError::FeedNotFound { feed_id }) if feed_id == feed.id
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn triaged_ingest_filtered_stream_sidebar_count_and_unmute() -> TestResult {
+    use ferss_core::{ConfidenceScore, FilterState, TriageDecision};
+
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(10_000);
+    let (url, feed) = subscribe(
+        &store,
+        "https://filter.example/feed.xml",
+        "Filter Feed",
+        None,
+        t0,
+    )
+    .await?;
+    let entries = [
+        (
+            EntrySpec::simple("n1", "Normal Post", "ordinary news", 1_000).build(&url, feed.id)?,
+            TriageDecision::normal(),
+        ),
+        (
+            EntrySpec::simple("m1", "Sponsored Post", "buy our sponsor widget", 2_000)
+                .build(&url, feed.id)?,
+            TriageDecision {
+                filter_state: FilterState::Muted,
+                relevance_score: Some(ConfidenceScore::new(0.91)?),
+                filter_reason: Some("Rule: Sponsored".to_owned()),
+            },
+        ),
+        (
+            EntrySpec::simple("h1", "Rust Kernel Post", "great deep dive", 3_000)
+                .build(&url, feed.id)?,
+            TriageDecision {
+                filter_state: FilterState::Highlighted,
+                relevance_score: None,
+                filter_reason: Some("Rule: Rust".to_owned()),
+            },
+        ),
+    ];
+    let ids = store.ingest_triaged_entries(&entries).await?;
+
+    let muted = store.entry(ids[1]).await?.ok_or("muted entry missing")?;
+    assert!(muted.read_state.is_read());
+    assert_eq!(muted.filter_state, FilterState::Muted);
+    assert_eq!(muted.relevance_score, Some(ConfidenceScore::new(0.91)?));
+    assert_eq!(muted.filter_reason.as_deref(), Some("Rule: Sponsored"));
+
+    let summary = store.sidebar_summary().await?;
+    assert_eq!((summary.total_unread, summary.total_filtered), (2, 1));
+
+    let unread_q = |scope| StreamQuery {
+        scope,
+        read_filter: ReadFilter::UnreadOnly,
+        sort: SortOrder::NewestFirst,
+        limit: 20,
+        offset: 0,
+    };
+    let unread_all = store.query_stream(unread_q(StreamScope::All)).await?;
+    assert_eq!(unread_all.len(), 2);
+    assert!(unread_all.iter().all(|e| e.id != ids[1]));
+
+    // Filtered stream shows muted entries even when UnreadOnly is requested.
+    let filtered = store.query_stream(unread_q(StreamScope::Filtered)).await?;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, ids[1]);
+
+    // Searching within StreamScope::Filtered returns only muted matches.
+    let filtered_hits = store
+        .search_entries(
+            &SearchQuery::parse("post")?,
+            StreamScope::Filtered,
+            ReadFilter::UnreadOnly,
+            20,
+        )
+        .await?;
+    assert_eq!(filtered_hits.len(), 1);
+    assert_eq!(filtered_hits[0].entry.id, ids[1]);
+
+    // Unmuting restores Normal + unread and emits MarkUnread + UpdateEntryTriage sync events.
+    let events_before = store.list_unsynced_events(100).await?.len();
+    store
+        .unmute_entry(ids[1], UnixMillis::from_millis(20_000))
+        .await?;
+    let unmuted = store.entry(ids[1]).await?.ok_or("unmuted entry missing")?;
+    assert_eq!(unmuted.filter_state, FilterState::Normal);
+    assert_eq!(
+        (unmuted.relevance_score, unmuted.filter_reason.as_deref()),
+        (None, None)
+    );
+    assert!(!unmuted.read_state.is_read());
+
+    let after_summary = store.sidebar_summary().await?;
+    assert_eq!(
+        (after_summary.total_unread, after_summary.total_filtered),
+        (3, 0)
+    );
+
+    let events_after = store.list_unsynced_events(100).await?;
+    assert_eq!(events_after.len(), events_before + 2);
+    assert!(matches!(
+        events_after[events_before].op,
+        SyncOp::MarkUnread { .. }
+    ));
+    assert!(matches!(
+        events_after[events_before + 1].op,
+        SyncOp::UpdateEntryTriage {
+            filter_state: FilterState::Normal,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_service_reapply_triage_rules_updates_existing_entries() -> TestResult {
+    use std::sync::Arc;
+
+    use ferss_core::{
+        FilterState, MatchField, NewTriageRule, ReaderService, RulePattern, TriageAction,
+        TriageMatcher,
+    };
+
+    let store = Arc::new(Store::open_in_memory().await?);
+    let service = ReaderService::with_defaults(Arc::clone(&store))?;
+    assert_eq!(
+        service.triage_status(),
+        ferss_core::ClassifierStatus::Disabled
+    );
+
+    let t0 = UnixMillis::from_millis(50_000);
+    let (url, feed) = subscribe(
+        &store,
+        "https://reapply.example/feed.xml",
+        "Reapply Feed",
+        None,
+        t0,
+    )
+    .await?;
+    let ids = store
+        .ingest_entries(&[
+            EntrySpec::simple("e1", "Sponsored Deals", "discount offer", 1_000)
+                .build(&url, feed.id)?,
+            EntrySpec::simple("e2", "Rust Async Deep Dive", "futures explained", 2_000)
+                .build(&url, feed.id)?,
+            EntrySpec::simple("e3", "Regular Note", "nothing special", 3_000)
+                .build(&url, feed.id)?,
+        ])
+        .await?;
+
+    let mute_rule = store
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: None,
+                name: RulePattern::parse("Sponsored")?,
+                action: TriageAction::Mute,
+                matcher: TriageMatcher::Keyword {
+                    pattern: RulePattern::parse("sponsored")?,
+                    field: MatchField::Title,
+                },
+                enabled: true,
+            },
+            t0,
+        )
+        .await?;
+    store
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: Some(feed.id),
+                name: RulePattern::parse("Rust")?,
+                action: TriageAction::Highlight,
+                matcher: TriageMatcher::Keyword {
+                    pattern: RulePattern::parse("rust")?,
+                    field: MatchField::Title,
+                },
+                enabled: true,
+            },
+            t0,
+        )
+        .await?;
+
+    let stats = service.reapply_triage_rules(Some(feed.id), 100).await?;
+    assert_eq!(stats.evaluated, 3);
+    assert_eq!(stats.muted, 1);
+    assert_eq!(stats.highlighted, 1);
+    assert_eq!(stats.cleared, 0);
+
+    let e1 = store.entry(ids[0]).await?.ok_or("e1 missing")?;
+    assert_eq!(e1.filter_state, FilterState::Muted);
+    assert!(e1.read_state.is_read());
+    let e2 = store.entry(ids[1]).await?.ok_or("e2 missing")?;
+    assert_eq!(e2.filter_state, FilterState::Highlighted);
+    assert!(!e2.read_state.is_read());
+
+    // Disabling the mute rule and reapplying clears filter_state without un-reading e1.
+    store
+        .set_triage_rule_enabled(mute_rule.id, false, t0)
+        .await?;
+    let cleared_stats = service.reapply_triage_rules(Some(feed.id), 100).await?;
+    assert_eq!(cleared_stats.evaluated, 3);
+    assert_eq!(cleared_stats.muted, 0);
+    assert_eq!(cleared_stats.highlighted, 1);
+    assert_eq!(cleared_stats.cleared, 1);
+
+    let e1_after = store.entry(ids[0]).await?.ok_or("e1 missing")?;
+    assert_eq!(e1_after.filter_state, FilterState::Normal);
+    assert!(e1_after.read_state.is_read());
+    Ok(())
+}

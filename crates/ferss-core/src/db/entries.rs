@@ -8,9 +8,9 @@ use turso::transaction::TransactionBehavior;
 use turso::{Connection, Value, params_from_iter};
 
 use crate::domain::{
-    EntryId, EntryUid, FeedId, NewEntry, PruneStats, ReadFilter, RetentionPolicy, SanitizedHtml,
-    SearchHit, SearchQuery, SortOrder, StreamEntry, StreamQuery, StreamScope, SyncEntityType,
-    SyncOp, UnixMillis,
+    EntryId, EntryUid, FeedId, FilterState, NewEntry, PruneStats, ReadFilter, RetentionPolicy,
+    SanitizedHtml, SearchHit, SearchQuery, SortOrder, StreamEntry, StreamQuery, StreamScope,
+    SyncEntityType, SyncOp, TriageDecision, UnixMillis,
 };
 use crate::search::{DeleteEntriesError, IndexEntriesError, QuerySearchIndexError, SearchDocument};
 
@@ -28,6 +28,9 @@ pub enum IngestEntriesError {
     /// Database transaction failed.
     #[error("failed to ingest entries")]
     Database(#[from] turso::Error),
+    /// Failed to record a triage sync event for a classified entry.
+    #[error("failed to record entry triage sync event")]
+    SyncEvent(#[source] AppendSyncEventError),
     /// Tantivy indexing failed after commit.
     #[error(transparent)]
     SearchIndex(#[from] IndexEntriesError),
@@ -132,6 +135,26 @@ impl Store {
         &self,
         entries: &[NewEntry],
     ) -> Result<Vec<EntryId>, IngestEntriesError> {
+        let with_defaults: Vec<(NewEntry, TriageDecision)> = entries
+            .iter()
+            .cloned()
+            .map(|entry| (entry, TriageDecision::normal()))
+            .collect();
+        self.ingest_triaged_entries(&with_defaults).await
+    }
+
+    /// Inserts new entries alongside their classification decisions, auto-marking muted entries
+    /// as read, skipping duplicates, and indexing newly inserted entries in Tantivy.
+    ///
+    /// Returns the IDs of newly inserted entries.
+    ///
+    /// # Errors
+    /// Returns [`IngestEntriesError`] if the database transaction, sync event write, or Tantivy
+    /// indexing fails.
+    pub async fn ingest_triaged_entries(
+        &self,
+        entries: &[(NewEntry, TriageDecision)],
+    ) -> Result<Vec<EntryId>, IngestEntriesError> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -144,7 +167,7 @@ impl Store {
         let mut inserted_ids = Vec::new();
         let mut docs_to_index = Vec::new();
 
-        for entry in entries {
+        for (entry, decision) in entries {
             let uid = entry.entry_uid.as_str();
             let mut exists = tx
                 .query(
@@ -162,29 +185,27 @@ impl Store {
             }
 
             let entry_id = EntryId::new();
-            tx.execute(
-                "INSERT INTO entries (
-                    id, entry_uid, feed_id, guid, url, title, author,
-                    summary_html, content_html, full_text_html, plain_text,
-                    published_at, fetched_at, is_read, read_at, is_starred, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, NULL, 0, ?13)",
-                params_from_iter([
-                    Value::Text(entry_id.to_string()),
-                    Value::Text(uid.to_owned()),
-                    Value::Text(entry.feed_id.to_string()),
-                    opt_text_param(entry.guid.as_deref()),
-                    opt_text_param(entry.url.as_ref().map(AsRef::as_ref)),
-                    Value::Text(entry.title.clone()),
-                    opt_text_param(entry.author.as_deref()),
-                    opt_text_param(entry.summary_html.as_ref().map(AsRef::as_ref)),
-                    opt_text_param(entry.content_html.as_ref().map(AsRef::as_ref)),
-                    opt_text_param(entry.full_text_html.as_ref().map(AsRef::as_ref)),
-                    Value::Text(entry.plain_text.clone()),
-                    Value::Integer(entry.published_at.as_millis()),
-                    Value::Integer(entry.fetched_at.as_millis()),
-                ]),
-            )
-            .await?;
+            insert_entry_row(&tx, entry_id, entry, decision).await?;
+
+            if decision.filter_state != FilterState::Normal || decision.relevance_score.is_some() {
+                let hlc = self.next_hlc(entry.fetched_at);
+                let op = SyncOp::UpdateEntryTriage {
+                    entry_uid: entry.entry_uid.clone(),
+                    filter_state: decision.filter_state,
+                    relevance_score: decision.relevance_score,
+                    filter_reason: decision.filter_reason.clone(),
+                };
+                append_sync_event(
+                    &tx,
+                    self.device_id,
+                    &hlc,
+                    SyncEntityType::EntryState,
+                    uid,
+                    &op,
+                )
+                .await
+                .map_err(IngestEntriesError::SyncEvent)?;
+            }
 
             inserted_ids.push(entry_id);
             docs_to_index.push(SearchDocument {
@@ -204,6 +225,47 @@ impl Store {
         }
 
         Ok(inserted_ids)
+    }
+
+    /// Loads recent entries from active feeds (optionally filtered to one feed) for triage rule
+    /// re-evaluation.
+    ///
+    /// # Errors
+    /// Returns [`QueryStreamError`] if querying or decoding fails.
+    pub async fn recent_entries_for_triage(
+        &self,
+        feed_id: Option<FeedId>,
+        limit: u32,
+    ) -> Result<Vec<StreamEntry>, QueryStreamError> {
+        let conn = self.conn.lock().await;
+        let last_visit_at = read_meta_millis(&conn, "last_visit_at").await?;
+        let (feed_clause, params) = feed_id.map_or_else(
+            || ("", vec![Value::Integer(i64::from(limit))]),
+            |fid| {
+                (
+                    "AND e.feed_id = ?",
+                    vec![
+                        Value::Text(fid.to_string()),
+                        Value::Integer(i64::from(limit)),
+                    ],
+                )
+            },
+        );
+        let sql = format!(
+            "SELECT {} FROM entries e
+             JOIN feeds f ON f.id = e.feed_id
+             WHERE f.deleted_at IS NULL {feed_clause}
+             ORDER BY e.published_at DESC, e.fetched_at DESC, e.id DESC
+             LIMIT ?",
+            rows::STREAM_ENTRY_COLUMNS
+        );
+        let mut results = conn.query(&sql, params_from_iter(params)).await?;
+        drop(conn);
+        let mut entries = Vec::new();
+        while let Some(row) = results.next().await? {
+            entries.push(rows::decode_stream_entry(&row, last_visit_at)?);
+        }
+        Ok(entries)
     }
 
     /// Fetches a single entry hydrated with parent feed metadata and session `is_new` status.
@@ -252,8 +314,13 @@ impl Store {
                 conditions.push("e.feed_id = ?");
                 params.push(Value::Text(feed_id.to_string()));
             }
+            StreamScope::Filtered => {
+                conditions.push("e.filter_state = 'muted'");
+            }
         }
-        if matches!(query.read_filter, ReadFilter::UnreadOnly) {
+        if matches!(query.read_filter, ReadFilter::UnreadOnly)
+            && !matches!(query.scope, StreamScope::Filtered)
+        {
             conditions.push("e.is_read = 0");
         }
 
@@ -422,12 +489,19 @@ impl Store {
                     feed_key,
                 )
             }
+            StreamScope::Filtered => (
+                Some("e.filter_state = 'muted'"),
+                None,
+                "filtered".to_owned(),
+            ),
         };
 
         let mut conditions = vec!["f.deleted_at IS NULL", "e.is_read = 0", "e.fetched_at <= ?"];
         let mut params = vec![Value::Integer(fetched_at_lte.as_millis())];
-        if let (Some(cond), Some(param)) = (scope_condition, scope_param) {
+        if let Some(cond) = scope_condition {
             conditions.push(cond);
+        }
+        if let Some(param) = scope_param {
             params.push(param);
         }
 
@@ -652,8 +726,14 @@ impl Store {
             }
             let raw_len = raw_hits.len();
             let candidate_ids: Vec<EntryId> = raw_hits.iter().map(|h| h.entry_id).collect();
-            let mut hydrated =
-                hydrate_entries_by_id(&conn, &candidate_ids, read_filter, last_visit_at).await?;
+            let mut hydrated = hydrate_entries_by_id(
+                &conn,
+                &candidate_ids,
+                read_filter,
+                scope == StreamScope::Filtered,
+                last_visit_at,
+            )
+            .await?;
 
             for raw in raw_hits {
                 if !seen_ids.insert(raw.entry_id) {
@@ -683,12 +763,62 @@ impl Store {
     }
 }
 
+async fn insert_entry_row(
+    tx: &turso::transaction::Transaction<'_>,
+    entry_id: EntryId,
+    entry: &NewEntry,
+    decision: &TriageDecision,
+) -> Result<(), turso::Error> {
+    let is_muted = decision.filter_state == FilterState::Muted;
+    let is_read_val = i64::from(is_muted);
+    let read_at_val = if is_muted {
+        Value::Integer(entry.fetched_at.as_millis())
+    } else {
+        Value::Null
+    };
+    let score_val = decision
+        .relevance_score
+        .map_or(Value::Null, |s| Value::Real(f64::from(s.value())));
+    let reason_val = opt_text_param(decision.filter_reason.as_deref());
+
+    tx.execute(
+        "INSERT INTO entries (
+            id, entry_uid, feed_id, guid, url, title, author,
+            summary_html, content_html, full_text_html, plain_text,
+            published_at, fetched_at, is_read, read_at, is_starred,
+            filter_state, relevance_score, filter_reason, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?13)",
+        params_from_iter([
+            Value::Text(entry_id.to_string()),
+            Value::Text(entry.entry_uid.as_str().to_owned()),
+            Value::Text(entry.feed_id.to_string()),
+            opt_text_param(entry.guid.as_deref()),
+            opt_text_param(entry.url.as_ref().map(AsRef::as_ref)),
+            Value::Text(entry.title.clone()),
+            opt_text_param(entry.author.as_deref()),
+            opt_text_param(entry.summary_html.as_ref().map(AsRef::as_ref)),
+            opt_text_param(entry.content_html.as_ref().map(AsRef::as_ref)),
+            opt_text_param(entry.full_text_html.as_ref().map(AsRef::as_ref)),
+            Value::Text(entry.plain_text.clone()),
+            Value::Integer(entry.published_at.as_millis()),
+            Value::Integer(entry.fetched_at.as_millis()),
+            Value::Integer(is_read_val),
+            read_at_val,
+            Value::Text(decision.filter_state.as_str().to_owned()),
+            score_val,
+            reason_val,
+        ]),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn active_feed_ids_for_scope(
     conn: &Connection,
     scope: StreamScope,
 ) -> Result<Vec<FeedId>, SearchEntriesError> {
     let mut results = match scope {
-        StreamScope::All => {
+        StreamScope::All | StreamScope::Filtered => {
             conn.query("SELECT id FROM feeds WHERE deleted_at IS NULL", ())
                 .await?
         }
@@ -718,6 +848,7 @@ async fn hydrate_entries_by_id(
     conn: &Connection,
     entry_ids: &[EntryId],
     read_filter: ReadFilter,
+    filtered_only: bool,
     last_visit_at: UnixMillis,
 ) -> Result<HashMap<EntryId, StreamEntry>, SearchEntriesError> {
     if entry_ids.is_empty() {
@@ -727,14 +858,17 @@ async fn hydrate_entries_by_id(
     let placeholders = std::iter::repeat_n("?", entry_ids.len())
         .collect::<Vec<_>>()
         .join(", ");
-    let read_clause = match read_filter {
-        ReadFilter::UnreadOnly => " AND e.is_read = 0",
-        ReadFilter::All => "",
+    let filter_clause = if filtered_only {
+        " AND e.filter_state = 'muted'"
+    } else if matches!(read_filter, ReadFilter::UnreadOnly) {
+        " AND e.is_read = 0"
+    } else {
+        ""
     };
     let sql = format!(
         "SELECT {} FROM entries e
          JOIN feeds f ON f.id = e.feed_id
-         WHERE f.deleted_at IS NULL AND e.id IN ({placeholders}){read_clause}",
+         WHERE f.deleted_at IS NULL AND e.id IN ({placeholders}){filter_clause}",
         rows::STREAM_ENTRY_COLUMNS
     );
     let params: Vec<Value> = entry_ids

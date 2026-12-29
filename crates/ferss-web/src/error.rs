@@ -271,6 +271,7 @@ impl From<RefreshFeedError> for WebError {
         match err {
             RefreshFeedError::NotFound { .. } => Self::not_found(err.to_string()),
             RefreshFeedError::LoadFeed(_)
+            | RefreshFeedError::LoadRules(_)
             | RefreshFeedError::Ingest(_)
             | RefreshFeedError::RecordPoll(_)
             | RefreshFeedError::RedirectUpdate(_) => Self::internal(err.to_string()),

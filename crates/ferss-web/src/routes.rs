@@ -134,6 +134,9 @@ pub fn parse_scope_spec(raw: &str) -> Result<StreamScope, WebError> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
         return Ok(StreamScope::All);
     }
+    if trimmed.eq_ignore_ascii_case("filtered") {
+        return Ok(StreamScope::Filtered);
+    }
     if let Some(id_str) = trimmed.strip_prefix("folder:") {
         let folder_id: FolderId = id_str.parse().map_err(|err| {
             WebError::bad_request(format!("invalid folder ID in scope '{trimmed}': {err}"))

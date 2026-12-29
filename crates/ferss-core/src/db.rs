@@ -7,6 +7,7 @@ mod folders;
 mod migrations;
 mod rows;
 mod session;
+mod triage;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,10 @@ pub use folders::{
 pub use migrations::{MigrationError, SCHEMA_VERSION};
 pub use rows::RowDecodeError;
 pub use session::{ClearNewMarkersError, PreferencesError, SessionError, SidebarSummaryError};
+pub use triage::{
+    CreateTriageRuleError, DeleteTriageRuleError, ListTriageRulesError, UnmuteEntryError,
+    UpdateEntryTriageError, UpdateTriageRuleError,
+};
 
 const DB_FILENAME: &str = "ferss.db";
 const FTS_DIRNAME: &str = "fts";
