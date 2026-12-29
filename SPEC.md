@@ -26,7 +26,7 @@
 - Multi-user accounts / social sharing
 - Offline image/media caching on disk
 - Mutual TLS (`mTLS`) client-certificate verification between reverse proxies and `ferss` (see Section 8)
-- Optional entry triage & relevance filtering (deterministic rules, optional feature-gated `candle` local encoder ML with CPU/GPU probing, and thin HTTP adapters for Jev / Gemini Decision 2; see Section 8)
+- Optional entry triage & relevance filtering (deterministic rules, plus feature-gated `candle` local encoder ML with CPU/GPU probing and feature-gated HTTP adapters for Jev / Gemini Decision 2; see Section 8)
 
 ---
 
@@ -358,7 +358,7 @@ new_since_gap_minutes = 30
   - Optional Cargo features (`local-ml` for CPU — compatible with the static `x86_64-unknown-linux-musl` Alpine build; `local-ml-metal` for macOS Metal; `local-ml-cuda` for NVIDIA CUDA).
   - Runs compact `.safetensors` bidirectional encoder decision models (e.g., **Laya / ModernBERT** or **DeBERTa-v3 NLI**), stored externally under `<data_dir>/models/` (managed via a future `ferss models pull` helper, never baked into the binary).
   - Runtime probing via `[triage.local]` `device = "auto" | "cpu" | "gpu"` (`auto` probes compiled CUDA/Metal backends and falls back cleanly to CPU; `gpu` fails fast if no GPU is found) plus `idle_unload_seconds` (e.g., `300`) to release model RAM between background poll cycles on small Proxmox containers.
-- **Tier 2 — Remote HTTP decision backends (zero new deps — direct `reqwest` + `serde_json`, no `rig` / no OpenAI chat layer):**
+- **Tier 2 — Remote HTTP decision backends (feature-gated `remote-triage`, zero new deps — direct `reqwest` + `serde_json`, no `rig` / no OpenAI chat layer):**
   - Any **Jev-compatible `/v1/systemone` endpoint** (local self-hosted **Kev**, **Decis**, **Curva** with open-weight models like **Cloudflare Clef-flash / Clef**, **NVIDIA Nemotron 3.5 Decision**, **Mammoth-1**, **Perplexity Decider**, or hosted Jev).
   - **Gemini Decisions API (`Gemini Decision 2`)** configured via API key env var (input-only billing, shared-input batch evaluation of multiple criteria per entry).
 - **Non-destructive UX & sync:** Store `filter_state` (`normal` | `muted` | `highlighted`), `relevance_score`, and `filter_reason` on `entries`; auto-mark muted entries read without deleting them, expose a "Filtered" stream view/filter to audit false positives, and run classification once at ingest time (propagating outcomes via `sync_events` so mobile/Android clients don't run local models on-device).
