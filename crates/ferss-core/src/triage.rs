@@ -1,11 +1,24 @@
 //! Deterministic Tier 0 triage classifier and pluggable async Tier 1/2 semantic scoring interface.
 
+#[cfg(feature = "local-ml")]
+pub mod local_ml;
+pub mod models;
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use thiserror::Error;
+
+#[cfg(feature = "local-ml")]
+pub use local_ml::{
+    ActiveDevice, InitLocalMlError, ModernBertNliScorer, ProbeDeviceError, probe_device,
+};
+pub use models::{
+    DownloadModelError, InstalledModel, ListModelsError, MODEL_FILES, download_hf_model,
+    download_model_from_base, is_model_installed, list_installed_models, model_dir_for,
+};
 
 use crate::domain::{
     ClassifierStatus, ConfidenceScore, FeedId, MatchField, TriageAction, TriageDecision,
@@ -71,6 +84,10 @@ pub trait SemanticScorer: Send + Sync + fmt::Debug {
         text: &'a str,
         criteria: &'a [&'a str],
     ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>>;
+
+    /// Unloads cached model resources if the backend supports idle unloading and has been idle
+    /// longer than its configured threshold.
+    fn maybe_unload_idle(&self) {}
 }
 
 /// Entry classification engine running deterministic Tier 0 rules first and optionally delegating
@@ -111,6 +128,13 @@ impl TriageEngine {
         self.semantic
             .as_ref()
             .map_or(ClassifierStatus::Disabled, |scorer| scorer.status())
+    }
+
+    /// Asks the configured semantic scorer (if any) to release cached model memory when idle.
+    pub fn maybe_unload_idle(&self) {
+        if let Some(scorer) = &self.semantic {
+            scorer.maybe_unload_idle();
+        }
     }
 
     /// Evaluates enabled deterministic (non-semantic) rules matching `input.feed_id`.

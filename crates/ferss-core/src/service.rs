@@ -723,6 +723,7 @@ impl ReaderService {
                     _ = poll_ticker.tick() => {
                         // Background poll errors are logged/retried on the next tick.
                         drop(service.poll_due_feeds(UnixMillis::now()).await);
+                        service.triage.maybe_unload_idle();
                     }
                     _ = prune_ticker.tick() => {
                         // Retention pruning errors are retried on the next scheduled tick.

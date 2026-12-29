@@ -24,19 +24,20 @@ pub use discovery::{
 };
 pub use domain::{
     ArticleUrl, ClassifierStatus, ClearEntriesStats, CompiledRegex, ConfidenceOutOfRangeError,
-    ConfidenceScore, DeviceId, EmptySearchQueryError, EntryId, EntryIdentity, EntryUid, EventId,
-    Feed, FeedId, FeedOverview, FeedTitle, FeedUpdate, FeedUrl, FilterState, Folder, FolderId,
-    FolderName, FolderOverview, HlcClock, HlcTimestamp, MAX_RULE_PATTERN_CHARS, MAX_USERNAME_LEN,
-    MatchField, NewEntry, NewFeed, NewTriageRule, ParseEntryUidError, ParseFeedTitleError,
-    ParseFilterStateError, ParseFolderNameError, ParseHlcError, ParseIdError, ParseMatchFieldError,
-    ParseReadFilterError, ParseReadingFontError, ParseRegexPatternError, ParseRulePatternError,
-    ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError,
-    ParseTriageActionError, ParseUrlError, ParseUsernameError, PollSuccess, PruneStats,
-    PurgeFeedStats, ReadFilter, ReadState, ReadingFont, ReapplyTriageStats, RetentionPolicy,
-    RulePattern, SanitizedHtml, SearchHit, SearchQuery, SessionWatermark, SidebarSummary,
-    SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType,
-    SyncEvent, SyncOp, TriageAction, TriageDecision, TriageMatcher, TriageRule, TriageRuleId,
-    TriageRuleUpdate, UiPreferences, UnixMillis, Username,
+    ConfidenceScore, DEFAULT_LOCAL_MODEL_ID, DeviceId, EmptySearchQueryError, EntryId,
+    EntryIdentity, EntryUid, EventId, Feed, FeedId, FeedOverview, FeedTitle, FeedUpdate, FeedUrl,
+    FilterState, Folder, FolderId, FolderName, FolderOverview, HlcClock, HlcTimestamp,
+    LocalDevicePreference, LocalMlConfig, MAX_RULE_PATTERN_CHARS, MAX_USERNAME_LEN, MatchField,
+    ModelId, NewEntry, NewFeed, NewTriageRule, ParseEntryUidError, ParseFeedTitleError,
+    ParseFilterStateError, ParseFolderNameError, ParseHlcError, ParseIdError,
+    ParseLocalDevicePreferenceError, ParseMatchFieldError, ParseModelIdError, ParseReadFilterError,
+    ParseReadingFontError, ParseRegexPatternError, ParseRulePatternError, ParseSortOrderError,
+    ParseStreamViewModeError, ParseSyncEntityTypeError, ParseTriageActionError, ParseUrlError,
+    ParseUsernameError, PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState,
+    ReadingFont, ReapplyTriageStats, RetentionPolicy, RulePattern, SanitizedHtml, SearchHit,
+    SearchQuery, SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery,
+    StreamScope, StreamViewMode, SyncEntityType, SyncEvent, SyncOp, TriageAction, TriageDecision,
+    TriageMatcher, TriageRule, TriageRuleId, TriageRuleUpdate, UiPreferences, UnixMillis, Username,
 };
 pub use fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedFormat, FeedHttpClient, FeedHttpClientConfig,
@@ -48,6 +49,12 @@ pub use service::{
     FetchFullTextError, ReaderService, ReapplyTriageError, RefreshAllError, RefreshFeedError,
     RefreshOutcome, RefreshStatus, SubscribeError, SubscribeOutcome,
 };
+#[cfg(feature = "local-ml")]
 pub use triage::{
-    SemanticScoreError, SemanticScoreFuture, SemanticScorer, TriageEngine, TriageInput,
+    ActiveDevice, InitLocalMlError, ModernBertNliScorer, ProbeDeviceError, probe_device,
+};
+pub use triage::{
+    DownloadModelError, InstalledModel, ListModelsError, MODEL_FILES, SemanticScoreError,
+    SemanticScoreFuture, SemanticScorer, TriageEngine, TriageInput, download_hf_model,
+    download_model_from_base, is_model_installed, list_installed_models, model_dir_for,
 };

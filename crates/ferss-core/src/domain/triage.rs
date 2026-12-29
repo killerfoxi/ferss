@@ -1,7 +1,9 @@
 //! Entry triage domain types, validated matcher witnesses, and classifier status models.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -588,6 +590,175 @@ pub struct ReapplyTriageStats {
     pub cleared: u64,
 }
 
+/// Default Hugging Face repository identifier for the Tier 1 local zero-shot NLI classifier.
+pub const DEFAULT_LOCAL_MODEL_ID: &str = "MoritzLaurer/ModernBERT-base-zeroshot-v2.0";
+
+/// Maximum length in characters for each `<org>` / `<name>` segment in a [`ModelId`].
+const MAX_MODEL_SEGMENT_LEN: usize = 80;
+
+/// Compute backend preference for Tier 1 local semantic inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDevicePreference {
+    /// Automatically prefer an available GPU accelerator (e.g. Metal) and fall back to CPU.
+    #[default]
+    Auto,
+    /// Force pure-CPU inference even when a GPU accelerator is available.
+    Cpu,
+    /// Require a GPU accelerator and fail initialization if none is available.
+    Gpu,
+}
+
+/// Error returned when parsing a [`LocalDevicePreference`] string fails.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unknown local device preference '{value}' (expected 'auto', 'cpu', or 'gpu')")]
+pub struct ParseLocalDevicePreferenceError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl LocalDevicePreference {
+    /// Returns the canonical serialized string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+impl FromStr for LocalDevicePreference {
+    type Err = ParseLocalDevicePreferenceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("cpu") {
+            Ok(Self::Cpu)
+        } else if trimmed.eq_ignore_ascii_case("gpu") {
+            Ok(Self::Gpu)
+        } else {
+            Err(ParseLocalDevicePreferenceError {
+                value: s.to_owned(),
+            })
+        }
+    }
+}
+
+/// Error returned when parsing a Hugging Face [`ModelId`] fails.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error(
+    "invalid model id '{input}' (expected '<org>/<name>' with 1..=80 ASCII [A-Za-z0-9._-] chars per segment)"
+)]
+pub struct ParseModelIdError {
+    /// Invalid raw model identifier string.
+    pub input: String,
+}
+
+/// Validated Hugging Face repository identifier in `<org>/<name>` form.
+///
+/// Both segments are restricted to `1..=80` ASCII `[A-Za-z0-9._-]` characters with no leading or
+/// trailing `.` and neither `.` nor `..`, making filesystem path traversal unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelId(String);
+
+impl ModelId {
+    /// Parses and validates a Hugging Face `<org>/<name>` model identifier.
+    ///
+    /// # Errors
+    /// Returns [`ParseModelIdError`] if `raw` does not contain exactly two `/`‑separated segments
+    /// or either segment violates the length, character, or path-safety rules.
+    pub fn parse(raw: &str) -> Result<Self, ParseModelIdError> {
+        let trimmed = raw.trim();
+        let Some((org, name)) = trimmed.split_once('/') else {
+            return Err(ParseModelIdError {
+                input: raw.to_owned(),
+            });
+        };
+        if name.contains('/') || !is_valid_model_segment(org) || !is_valid_model_segment(name) {
+            return Err(ParseModelIdError {
+                input: raw.to_owned(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the canonical `<org>/<name>` identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns a filesystem-safe directory slug (`<org>--<name>`).
+    #[must_use]
+    pub fn dir_slug(&self) -> String {
+        self.0.replace('/', "--")
+    }
+}
+
+fn is_valid_model_segment(segment: &str) -> bool {
+    let len = segment.len();
+    (1..=MAX_MODEL_SEGMENT_LEN).contains(&len)
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl AsRef<str> for ModelId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<ModelId> for String {
+    fn from(id: ModelId) -> Self {
+        id.0
+    }
+}
+
+impl FromStr for ModelId {
+    type Err = ParseModelIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for ModelId {
+    type Error = ParseModelIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+/// Configuration for the embedded Tier 1 local ML semantic classifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalMlConfig {
+    /// Hugging Face repository identifier for the classifier model.
+    pub model: ModelId,
+    /// Local directory holding `config.json`, `tokenizer.json`, and `model.safetensors`.
+    pub model_dir: PathBuf,
+    /// Preferred compute backend (`auto`, `cpu`, or `gpu`).
+    pub device: LocalDevicePreference,
+    /// Optional idle duration after which loaded model weights are dropped to reclaim RAM.
+    pub idle_unload: Option<Duration>,
+}
+
 /// Runtime availability status of the optional Tier 1/2 semantic classifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -675,6 +846,66 @@ mod tests {
             RulePattern::parse(&"x".repeat(MAX_RULE_PATTERN_CHARS + 1)),
             Err(ParseRulePatternError::TooLong { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn model_id_validates_format_and_rejects_traversal() -> Result<(), ParseModelIdError> {
+        let default = ModelId::parse(DEFAULT_LOCAL_MODEL_ID)?;
+        assert_eq!(default.as_str(), DEFAULT_LOCAL_MODEL_ID);
+        assert_eq!(
+            default.dir_slug(),
+            "MoritzLaurer--ModernBERT-base-zeroshot-v2.0"
+        );
+
+        let trimmed = ModelId::parse("  org_1/model-2.0  ")?;
+        assert_eq!(trimmed.as_str(), "org_1/model-2.0");
+
+        for invalid in [
+            "",
+            "single-segment",
+            "a/b/c",
+            "/name",
+            "org/",
+            "./model",
+            "../model",
+            "org/..",
+            "org/.",
+            ".org/model",
+            "org/.model",
+            "org./model",
+            "org/model.",
+            "org/mo del",
+            "org\\name/model",
+        ] {
+            assert!(
+                ModelId::parse(invalid).is_err(),
+                "should reject {invalid:?}"
+            );
+        }
+
+        let too_long = format!("{}/model", "a".repeat(MAX_MODEL_SEGMENT_LEN + 1));
+        assert!(ModelId::parse(&too_long).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_device_preference_parses_and_round_trips_serde()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (input, expected, serialized) in [
+            ("auto", LocalDevicePreference::Auto, "\"auto\""),
+            ("CPU", LocalDevicePreference::Cpu, "\"cpu\""),
+            ("  gpu ", LocalDevicePreference::Gpu, "\"gpu\""),
+        ] {
+            let parsed: LocalDevicePreference = input.parse()?;
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed)?, serialized);
+            assert_eq!(
+                serde_json::from_str::<LocalDevicePreference>(serialized)?,
+                expected
+            );
+        }
+        assert!("tpu".parse::<LocalDevicePreference>().is_err());
         Ok(())
     }
 

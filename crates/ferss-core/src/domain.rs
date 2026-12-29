@@ -25,8 +25,10 @@ pub use text::{
 };
 pub use time::{HlcClock, HlcTimestamp, ParseHlcError, UnixMillis};
 pub use triage::{
-    ClassifierStatus, CompiledRegex, ConfidenceOutOfRangeError, ConfidenceScore, FilterState,
-    MAX_RULE_PATTERN_CHARS, MatchField, NewTriageRule, ParseFilterStateError, ParseMatchFieldError,
+    ClassifierStatus, CompiledRegex, ConfidenceOutOfRangeError, ConfidenceScore,
+    DEFAULT_LOCAL_MODEL_ID, FilterState, LocalDevicePreference, LocalMlConfig,
+    MAX_RULE_PATTERN_CHARS, MatchField, ModelId, NewTriageRule, ParseFilterStateError,
+    ParseLocalDevicePreferenceError, ParseMatchFieldError, ParseModelIdError,
     ParseRegexPatternError, ParseRulePatternError, ParseTriageActionError, ReapplyTriageStats,
     RulePattern, TriageAction, TriageDecision, TriageMatcher, TriageRule, TriageRuleUpdate,
 };
