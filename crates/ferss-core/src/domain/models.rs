@@ -486,6 +486,33 @@ pub struct PruneStats {
     pub entries_pruned: u64,
 }
 
+/// Aggregate record counts for a single user store (used by admin dashboards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StoreStats {
+    /// Active subscribed feed count.
+    pub feed_count: u64,
+    /// Active folder count.
+    pub folder_count: u64,
+    /// Total stored entry count (read and unread).
+    pub entry_count: u64,
+    /// Unread entry count.
+    pub unread_count: u64,
+}
+
+/// Summary statistics returned after permanently purging a feed and its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PurgeFeedStats {
+    /// Number of stored entries permanently removed with the feed.
+    pub entries_removed: u64,
+}
+
+/// Summary statistics returned after clearing all entries from a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClearEntriesStats {
+    /// Number of stored entries permanently removed.
+    pub entries_removed: u64,
+}
+
 /// High-level entity domain recorded in `sync_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

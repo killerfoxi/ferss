@@ -11,15 +11,15 @@ pub use ids::{
     ParseIdError,
 };
 pub use models::{
-    Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, NewEntry, NewFeed,
+    ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, NewEntry, NewFeed,
     ParseReadFilterError, ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError,
-    PollSuccess, PruneStats, ReadFilter, ReadState, RetentionPolicy, SearchHit, SessionWatermark,
-    SidebarSummary, SortOrder, StreamEntry, StreamQuery, StreamScope, StreamViewMode,
-    SyncEntityType, SyncEvent, SyncOp, UiPreferences,
+    PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState, RetentionPolicy, SearchHit,
+    SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope,
+    StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences,
 };
 pub use text::{
-    EmptySearchQueryError, FeedTitle, FolderName, ParseFeedTitleError, ParseFolderNameError,
-    SanitizedHtml, SearchQuery,
+    EmptySearchQueryError, FeedTitle, FolderName, MAX_USERNAME_LEN, ParseFeedTitleError,
+    ParseFolderNameError, ParseUsernameError, SanitizedHtml, SearchQuery, Username,
 };
 pub use time::{HlcClock, HlcTimestamp, ParseHlcError, UnixMillis};
 pub use urls::{ArticleUrl, FeedUrl, ParseUrlError};

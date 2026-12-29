@@ -1,5 +1,6 @@
 //! Persistent `turso` database store with transactional `sync_events` logging.
 
+mod admin;
 mod entries;
 mod feeds;
 mod folders;
@@ -21,6 +22,7 @@ use crate::domain::{
 };
 use crate::search::{OpenSearchIndexError, SearchIndex};
 
+pub use admin::{ClearEntriesError, PurgeFeedError, StoreStatsError};
 pub use entries::{
     IngestEntriesError, MarkAllReadError, PruneError, QueryStreamError, SaveFullTextError,
     SearchEntriesError, SetEntriesReadError,

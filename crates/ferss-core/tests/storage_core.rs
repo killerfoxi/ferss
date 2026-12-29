@@ -890,3 +890,270 @@ async fn folder_reordering_persists_emits_sync_event_and_rejects_invalid_ids() -
     assert_eq!(partial_orders, vec![0, 1, 2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn store_stats_tracks_active_feeds_folders_entries_and_unread() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    assert_eq!(store.stats().await?, ferss_core::StoreStats::default());
+
+    let day_ms: i64 = 86_400_000;
+    let now = UnixMillis::from_millis(10 * day_ms);
+    let folder_a = store
+        .create_folder(FolderName::parse("Alpha")?, now)
+        .await?;
+    let folder_b = store.create_folder(FolderName::parse("Beta")?, now).await?;
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://alpha.example/feed.xml",
+        "Alpha Feed",
+        Some(folder_a.id),
+        now,
+    )
+    .await?;
+    let (url_b, feed_b) = subscribe(
+        &store,
+        "https://beta.example/feed.xml",
+        "Beta Feed",
+        Some(folder_b.id),
+        now,
+    )
+    .await?;
+
+    let a_ids = store
+        .ingest_entries(&[
+            EntrySpec::simple("a1", "A1", "body a1", now.as_millis()).build(&url_a, feed_a.id)?,
+            EntrySpec::simple("a2", "A2", "body a2", now.as_millis()).build(&url_a, feed_a.id)?,
+        ])
+        .await?;
+    let _b_ids = store
+        .ingest_entries(&[
+            EntrySpec::simple("b1", "B1", "body b1", now.as_millis()).build(&url_b, feed_b.id)?
+        ])
+        .await?;
+    store.set_entry_read(a_ids[0], true, now).await?;
+
+    assert_eq!(
+        store.stats().await?,
+        ferss_core::StoreStats {
+            feed_count: 2,
+            folder_count: 2,
+            entry_count: 3,
+            unread_count: 2,
+        }
+    );
+
+    // Soft-deleted feeds and folders are excluded from aggregate counts.
+    store.unsubscribe_feed(feed_b.id, now).await?;
+    store.delete_folder(folder_b.id, now).await?;
+    assert_eq!(
+        store.stats().await?,
+        ferss_core::StoreStats {
+            feed_count: 1,
+            folder_count: 1,
+            entry_count: 2,
+            unread_count: 1,
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn purge_feed_removes_content_tombstones_and_search_docs_only_for_target() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let day_ms: i64 = 86_400_000;
+    let now = UnixMillis::from_millis(200 * day_ms);
+
+    let missing_id = FeedId::new();
+    let missing_err = store.purge_feed(missing_id).await;
+    assert!(matches!(
+        missing_err,
+        Err(ferss_core::PurgeFeedError::NotFound { feed_id }) if feed_id == missing_id
+    ));
+
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://purge-a.example/feed.xml",
+        "Purge A",
+        None,
+        now,
+    )
+    .await?;
+    let (url_b, feed_b) = subscribe(
+        &store,
+        "https://purge-b.example/feed.xml",
+        "Purge B",
+        None,
+        now,
+    )
+    .await?;
+
+    let pruned_a = EntrySpec::simple("pa-old", "Pruned A", "nebula pruned", 10 * day_ms)
+        .build(&url_a, feed_a.id)?;
+    let live_a = EntrySpec::simple("pa-live", "Live A", "nebula alpha", 190 * day_ms)
+        .build(&url_a, feed_a.id)?;
+    let live_b = EntrySpec::simple("pb-live", "Live B", "nebula beta", 190 * day_ms)
+        .build(&url_b, feed_b.id)?;
+
+    let a_ids = store.ingest_entries(&[pruned_a.clone(), live_a]).await?;
+    let b_ids = store.ingest_entries(&[live_b]).await?;
+    store.set_entry_read(a_ids[0], true, now).await?;
+    let pruned = store
+        .prune_read_entries(
+            RetentionPolicy {
+                max_read_age_days: 90,
+                max_read_per_feed: 10,
+            },
+            now,
+        )
+        .await?;
+    assert_eq!(pruned.entries_pruned, 1);
+
+    let stats = store.purge_feed(feed_a.id).await?;
+    assert_eq!(stats.entries_removed, 1);
+    assert!(store.feed(feed_a.id).await?.is_none());
+    assert!(store.entry(a_ids[1]).await?.is_none());
+    assert!(store.feed(feed_b.id).await?.is_some());
+    assert!(store.entry(b_ids[0]).await?.is_some());
+
+    // Search index removes target feed entries while keeping other feeds searchable.
+    let hits = store
+        .search_entries(
+            &SearchQuery::parse("nebula")?,
+            StreamScope::All,
+            ReadFilter::All,
+            10,
+        )
+        .await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, b_ids[0]);
+
+    // Soft-deleted feeds are also rejected by purge_feed.
+    let second_purge = store.purge_feed(feed_a.id).await;
+    assert!(matches!(
+        second_purge,
+        Err(ferss_core::PurgeFeedError::NotFound { feed_id }) if feed_id == feed_a.id
+    ));
+
+    // Tombstones in seen_entry_uids for the purged feed were deleted, so re-ingesting succeeds.
+    let (_, resub_a) = subscribe(
+        &store,
+        "https://purge-a.example/feed.xml",
+        "Purge A Again",
+        None,
+        now,
+    )
+    .await?;
+    let mut reingested_old = pruned_a;
+    reingested_old.feed_id = resub_a.id;
+    assert_eq!(store.ingest_entries(&[reingested_old]).await?.len(), 1);
+
+    // Purging a feed with zero entries succeeds cleanly without error.
+    let (_, empty_feed) = subscribe(
+        &store,
+        "https://purge-empty.example/feed.xml",
+        "Purge Empty",
+        None,
+        now,
+    )
+    .await?;
+    assert_eq!(store.purge_feed(empty_feed.id).await?.entries_removed, 0);
+    assert!(store.feed(empty_feed.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clear_all_entries_empties_entries_tombstones_search_and_resets_validators() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let day_ms: i64 = 86_400_000;
+    let now = UnixMillis::from_millis(200 * day_ms);
+
+    let folder = store.create_folder(FolderName::parse("Tech")?, now).await?;
+    let (url_a, feed_a) = subscribe(
+        &store,
+        "https://clear-a.example/feed.xml",
+        "Clear A",
+        Some(folder.id),
+        now,
+    )
+    .await?;
+    let (url_b, feed_b) = subscribe(
+        &store,
+        "https://clear-b.example/feed.xml",
+        "Clear B",
+        None,
+        now,
+    )
+    .await?;
+
+    store
+        .record_poll_success(
+            feed_a.id,
+            &PollSuccess {
+                etag: Some("\"etag-a\"".to_owned()),
+                last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_owned()),
+                fetched_at: now,
+                next_poll_at: now,
+            },
+        )
+        .await?;
+
+    let old_entry =
+        EntrySpec::simple("old", "Old", "comet old", 10 * day_ms).build(&url_a, feed_a.id)?;
+    let live_a =
+        EntrySpec::simple("la", "Live A", "comet alpha", 190 * day_ms).build(&url_a, feed_a.id)?;
+    let live_b =
+        EntrySpec::simple("lb", "Live B", "comet beta", 190 * day_ms).build(&url_b, feed_b.id)?;
+
+    let a_ids = store.ingest_entries(&[old_entry.clone(), live_a]).await?;
+    let _b_ids = store.ingest_entries(&[live_b]).await?;
+    store.set_entry_read(a_ids[0], true, now).await?;
+    assert_eq!(
+        store
+            .prune_read_entries(
+                RetentionPolicy {
+                    max_read_age_days: 90,
+                    max_read_per_feed: 10,
+                },
+                now,
+            )
+            .await?
+            .entries_pruned,
+        1
+    );
+
+    let cleared = store.clear_all_entries().await?;
+    assert_eq!(cleared.entries_removed, 2);
+
+    assert_eq!(
+        store.stats().await?,
+        ferss_core::StoreStats {
+            feed_count: 2,
+            folder_count: 1,
+            entry_count: 0,
+            unread_count: 0,
+        }
+    );
+
+    // Search index is emptied.
+    assert_eq!(
+        store
+            .search_entries(
+                &SearchQuery::parse("comet")?,
+                StreamScope::All,
+                ReadFilter::All,
+                10,
+            )
+            .await?,
+        []
+    );
+
+    // Active feed HTTP validators were cleared so next refresh re-fetches cleanly.
+    let after_a = store.feed(feed_a.id).await?.ok_or("feed A missing")?;
+    assert_eq!(after_a.etag, None);
+    assert_eq!(after_a.last_modified, None);
+    assert!(store.folder(folder.id).await?.is_some());
+
+    // Tombstones were cleared so previously pruned entries can be ingested again.
+    assert_eq!(store.ingest_entries(&[old_entry]).await?.len(), 1);
+    Ok(())
+}

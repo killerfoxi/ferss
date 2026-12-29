@@ -127,6 +127,20 @@ pub enum DeleteEntriesError {
     Reload(#[source] tantivy::TantivyError),
 }
 
+/// Error returned when clearing all documents from the search index.
+#[derive(Debug, Error)]
+pub enum ClearSearchIndexError {
+    /// Failed to schedule deletion of all documents.
+    #[error("failed to delete all documents from search index")]
+    DeleteAll(#[source] tantivy::TantivyError),
+    /// Failed to commit the clear operation.
+    #[error("failed to commit search index clear")]
+    Commit(#[source] tantivy::TantivyError),
+    /// Failed to reload the reader after clearing.
+    #[error("failed to reload search index reader")]
+    Reload(#[source] tantivy::TantivyError),
+}
+
 /// Error returned when executing a full-text search query.
 #[derive(Debug, Error)]
 pub enum QuerySearchIndexError {
@@ -263,6 +277,27 @@ impl SearchIndex {
         writer.commit().map_err(DeleteEntriesError::Commit)?;
         drop(writer);
         self.reader.reload().map_err(DeleteEntriesError::Reload)?;
+        Ok(())
+    }
+
+    /// Removes all documents from the search index, commits, and reloads the reader.
+    ///
+    /// # Errors
+    /// Returns [`ClearSearchIndexError`] if deleting, committing, or reloading the reader fails.
+    pub fn clear_all(&self) -> Result<(), ClearSearchIndexError> {
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Opstamp is ignored because the clear commits synchronously right below.
+        let _opstamp = writer
+            .delete_all_documents()
+            .map_err(ClearSearchIndexError::DeleteAll)?;
+        writer.commit().map_err(ClearSearchIndexError::Commit)?;
+        drop(writer);
+        self.reader
+            .reload()
+            .map_err(ClearSearchIndexError::Reload)?;
         Ok(())
     }
 
