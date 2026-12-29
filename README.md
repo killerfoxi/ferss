@@ -32,6 +32,14 @@ To build an optimized binary instead, run:
 devenv shell -- cargo build --release --bin ferss
 ```
 
+To cross-compile a static `x86_64-unknown-linux-musl` release binary for Alpine Linux from macOS, run:
+
+```sh
+devenv tasks run ferss:build-alpine
+```
+
+This writes the standalone executable to `target/x86_64-unknown-linux-musl/release/ferss`. An Alpine Linux container only needs the `ca-certificates` package for HTTPS feed fetches; pass `--data-dir` and `--config` when you start the binary if you do not use the default XDG paths.
+
 Open `http://127.0.0.1:8080` in your browser. Press `a` to subscribe to a feed, or press `?` to open the keyboard shortcut overlay.
 
 ## CLI Usage
