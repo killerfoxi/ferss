@@ -566,7 +566,15 @@ kbd {
 }
 
 .sidebar-folder > .sidebar-feed-list {
-  padding-left: 14px;
+  margin: 2px 0 4px 14px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
+.sidebar-folder > .sidebar-feed-list:empty {
+  margin-top: 0;
+  margin-bottom: 0;
+  border-left: none;
 }
 
 .sidebar.is-unread-only .sidebar-feed[data-unread-count="0"],
