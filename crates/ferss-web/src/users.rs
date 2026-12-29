@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferss_core::db::OpenStoreError;
-use ferss_core::{
-    BuildHttpClientError, FeedHttpClient, FeedHttpClientConfig, PollerConfig, ReaderService,
-    RetentionPolicy, Store, UnixMillis, Username,
+use ferss_core::db::{
+    ClearEntriesError, OpenStoreError, PurgeFeedError, SidebarSummaryError, StoreStatsError,
 };
+use ferss_core::{
+    BuildHttpClientError, ClearEntriesStats, FeedHttpClient, FeedHttpClientConfig, FeedId,
+    PollerConfig, PurgeFeedStats, ReaderService, RetentionPolicy, SidebarSummary, Store,
+    StoreStats, UnixMillis, Username,
+};
+use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
@@ -40,6 +44,102 @@ pub struct ListUsersError {
     /// Underlying I/O error.
     #[source]
     pub source: std::io::Error,
+}
+
+/// Error returned when loading admin summaries or per-user details.
+#[derive(Debug, Error)]
+pub enum AdminUsersError {
+    /// Failed to enumerate user directories.
+    #[error(transparent)]
+    List(#[from] ListUsersError),
+    /// Failed to open a user's store.
+    #[error(transparent)]
+    OpenStore(#[from] OpenUserStoreError),
+    /// Failed to query aggregate store statistics.
+    #[error(transparent)]
+    Stats(#[from] StoreStatsError),
+    /// Failed to query sidebar folder and feed metadata.
+    #[error(transparent)]
+    Sidebar(#[from] SidebarSummaryError),
+}
+
+/// Error returned when purging a specific feed from a target user's store.
+#[derive(Debug, Error)]
+pub enum AdminPurgeFeedError {
+    /// Failed to verify whether the target user exists.
+    #[error(transparent)]
+    List(#[from] ListUsersError),
+    /// Target user does not exist.
+    #[error("user '{username}' not found")]
+    UserNotFound {
+        /// Requested username.
+        username: Username,
+    },
+    /// Failed to open the target user's store.
+    #[error(transparent)]
+    OpenStore(#[from] OpenUserStoreError),
+    /// Purging the feed failed inside the user's store.
+    #[error(transparent)]
+    Purge(#[from] PurgeFeedError),
+}
+
+/// Error returned when clearing all entries from a target user's store.
+#[derive(Debug, Error)]
+pub enum AdminClearEntriesError {
+    /// Failed to verify whether the target user exists.
+    #[error(transparent)]
+    List(#[from] ListUsersError),
+    /// Target user does not exist.
+    #[error("user '{username}' not found")]
+    UserNotFound {
+        /// Requested username.
+        username: Username,
+    },
+    /// Failed to open the target user's store.
+    #[error(transparent)]
+    OpenStore(#[from] OpenUserStoreError),
+    /// Clearing entries failed inside the user's store.
+    #[error(transparent)]
+    Clear(#[from] ClearEntriesError),
+}
+
+/// Error returned when permanently deleting a user's isolated store directory.
+#[derive(Debug, Error)]
+pub enum DeleteUserError {
+    /// Background filesystem removal task failed to complete.
+    #[error("failed to execute user directory removal task")]
+    Join(#[from] tokio::task::JoinError),
+    /// Removing the user's directory from disk failed.
+    #[error("failed to remove user directory {}", path.display())]
+    RemoveDir {
+        /// Target user data directory.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Aggregate summary of a single isolated user store for the admin dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserSummary {
+    /// Normalized username.
+    pub username: Username,
+    /// Whether this user is the configured instance administrator.
+    pub is_admin: bool,
+    /// Aggregate feed, folder, entry, and unread counts.
+    pub stats: StoreStats,
+    /// Total size in bytes of files under this user's data directory.
+    pub disk_bytes: u64,
+}
+
+/// Detailed view of a single user store including per-feed sidebar metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserDetail {
+    /// Aggregate user store summary.
+    pub summary: UserSummary,
+    /// Full folder and feed breakdown with unread/new counts and health metadata.
+    pub sidebar: SidebarSummary,
 }
 
 /// Thread-safe registry lazily opening one isolated [`Store`] and [`ReaderService`] per user.
@@ -158,6 +258,165 @@ impl UserStoreManager {
         Ok(users.into_iter().collect())
     }
 
+    /// Returns `true` when `username` exists as a loaded store or valid directory on disk.
+    ///
+    /// Never auto-provisions a store for a missing user.
+    ///
+    /// # Errors
+    /// Returns [`ListUsersError`] if `users_root` exists but cannot be read.
+    pub async fn user_exists(&self, username: &Username) -> Result<bool, ListUsersError> {
+        Ok(self.discover_usernames().await?.contains(username))
+    }
+
+    /// Recursively sums file sizes under `users_root/<username>/`, returning `0` if absent or
+    /// unreadable. Symlinks are skipped.
+    pub async fn disk_usage_bytes(&self, username: &Username) -> u64 {
+        let dir = self.users_root.join(username.as_str());
+        tokio::task::spawn_blocking(move || sum_dir_bytes(&dir))
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Returns summary statistics and disk usage for all discovered users, sorted alphabetically.
+    ///
+    /// # Errors
+    /// Returns [`AdminUsersError`] if enumerating users, opening a store, or querying counts fails.
+    pub async fn list_user_summaries(
+        &self,
+        admin_user: Option<&Username>,
+    ) -> Result<Vec<UserSummary>, AdminUsersError> {
+        let usernames = self.discover_usernames().await?;
+        let mut summaries = Vec::with_capacity(usernames.len());
+        for username in usernames {
+            let service = self.service_for_user(&username).await?;
+            summaries.push(
+                self.build_user_summary(&username, &service, admin_user)
+                    .await?,
+            );
+        }
+        Ok(summaries)
+    }
+
+    /// Returns summary statistics and disk usage for `target`, or `Ok(None)` if not found.
+    ///
+    /// Never auto-provisions a store for a missing user.
+    ///
+    /// # Errors
+    /// Returns [`AdminUsersError`] if checking existence, opening the store, or querying fails.
+    pub async fn user_summary(
+        &self,
+        target: &Username,
+        admin_user: Option<&Username>,
+    ) -> Result<Option<UserSummary>, AdminUsersError> {
+        if !self.user_exists(target).await? {
+            return Ok(None);
+        }
+        let service = self.service_for_user(target).await?;
+        self.build_user_summary(target, &service, admin_user)
+            .await
+            .map(Some)
+    }
+
+    /// Returns detailed summary and sidebar metadata for `target`, or `Ok(None)` if not found.
+    ///
+    /// Never auto-provisions a store for a missing user.
+    ///
+    /// # Errors
+    /// Returns [`AdminUsersError`] if checking existence, opening the store, or querying fails.
+    pub async fn user_detail(
+        &self,
+        target: &Username,
+        admin_user: Option<&Username>,
+    ) -> Result<Option<UserDetail>, AdminUsersError> {
+        if !self.user_exists(target).await? {
+            return Ok(None);
+        }
+        let service = self.service_for_user(target).await?;
+        let summary = self
+            .build_user_summary(target, &service, admin_user)
+            .await?;
+        let sidebar = service.store().sidebar_summary().await?;
+        Ok(Some(UserDetail { summary, sidebar }))
+    }
+
+    /// Permanently removes a feed and its stored entries/search hits from `target`'s store.
+    ///
+    /// Never auto-provisions a store for a missing user.
+    ///
+    /// # Errors
+    /// Returns [`AdminPurgeFeedError`] if `target` does not exist, opening fails, or purging fails.
+    pub async fn purge_user_feed(
+        &self,
+        target: &Username,
+        feed_id: FeedId,
+    ) -> Result<PurgeFeedStats, AdminPurgeFeedError> {
+        if !self.user_exists(target).await? {
+            return Err(AdminPurgeFeedError::UserNotFound {
+                username: target.clone(),
+            });
+        }
+        let service = self.service_for_user(target).await?;
+        Ok(service.store().purge_feed(feed_id).await?)
+    }
+
+    /// Removes all stored entries and search hits from `target`'s store while preserving
+    /// subscriptions and folders.
+    ///
+    /// Never auto-provisions a store for a missing user.
+    ///
+    /// # Errors
+    /// Returns [`AdminClearEntriesError`] if `target` does not exist, opening fails, or clearing
+    /// fails.
+    pub async fn clear_user_entries(
+        &self,
+        target: &Username,
+    ) -> Result<ClearEntriesStats, AdminClearEntriesError> {
+        if !self.user_exists(target).await? {
+            return Err(AdminClearEntriesError::UserNotFound {
+                username: target.clone(),
+            });
+        }
+        let service = self.service_for_user(target).await?;
+        Ok(service.store().clear_all_entries().await?)
+    }
+
+    /// Evicts `target`'s cached [`ReaderService`] and removes its data directory from disk.
+    ///
+    /// Returns `Ok(true)` if the directory was removed, or `Ok(false)` if it did not exist.
+    ///
+    /// # Errors
+    /// Returns [`DeleteUserError`] if removing the directory fails or the task panics.
+    pub async fn delete_user(&self, target: &Username) -> Result<bool, DeleteUserError> {
+        let _open_guard = self.open_lock.lock().await;
+        // Drop the cached service handle so Turso and Tantivy close open files before removal.
+        let evicted = self.stores.write().await.remove(target);
+        drop(evicted);
+
+        let dir = self.users_root.join(target.as_str());
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(DeleteUserError::RemoveDir { path: dir, source }),
+        })
+        .await?
+    }
+
+    async fn build_user_summary(
+        &self,
+        username: &Username,
+        service: &ReaderService,
+        admin_user: Option<&Username>,
+    ) -> Result<UserSummary, AdminUsersError> {
+        let stats = service.store().stats().await?;
+        let disk_bytes = self.disk_usage_bytes(username).await;
+        Ok(UserSummary {
+            username: username.clone(),
+            is_admin: admin_user == Some(username),
+            stats,
+            disk_bytes,
+        })
+    }
+
     /// Spawns background polling and retention-pruning tasks across all discovered users.
     ///
     /// Exits cleanly when `shutdown` transitions to `true` or its sender drops.
@@ -250,4 +509,25 @@ impl UserStoreManager {
             }
         }
     }
+}
+
+fn sum_dir_bytes(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries.flatten().fold(0u64, |acc, entry| {
+        let Ok(file_type) = entry.file_type() else {
+            return acc;
+        };
+        if file_type.is_symlink() {
+            acc
+        } else if file_type.is_dir() {
+            acc.saturating_add(sum_dir_bytes(&entry.path()))
+        } else if file_type.is_file() {
+            let size = entry.metadata().map_or(0, |meta| meta.len());
+            acc.saturating_add(size)
+        } else {
+            acc
+        }
+    })
 }

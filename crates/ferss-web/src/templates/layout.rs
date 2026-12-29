@@ -27,6 +27,8 @@ pub enum ActiveNav {
     Feed(FeedId),
     /// Search results (`/search`).
     Search,
+    /// Admin dashboard and user management (`/admin`, `/admin/users/{username}`).
+    Admin,
 }
 
 /// Toolbar controls shown when viewing a stream page.
@@ -214,6 +216,14 @@ fn topbar(ctx: &PageContext<'_>, active_refresh_feed: Option<&str>) -> Html {
                     "?"
                 }
                 @if let Some(user) = ctx.current_user {
+                    @if user.is_admin {
+                        a #btn-admin.btn.btn-sm.is-active[ctx.active_nav == ActiveNav::Admin]
+                            href="/admin"
+                            title="Admin dashboard"
+                        {
+                            "Admin"
+                        }
+                    }
                     span.user-pill title=(format!("Signed in as {}", user.username.as_str())) {
                         (user.username.as_str())
                     }

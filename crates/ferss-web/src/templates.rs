@@ -1,5 +1,6 @@
 //! Server-rendered Maud HTML templates and shared view formatting helpers.
 
+pub mod admin;
 pub mod layout;
 pub mod login;
 pub mod overview;

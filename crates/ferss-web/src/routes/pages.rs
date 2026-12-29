@@ -268,7 +268,7 @@ pub async fn search(
     Ok(Html(layout::page_shell(&ctx, &content).into_string()))
 }
 
-async fn page_prelude(
+pub(super) async fn page_prelude(
     service: &ReaderService,
     session_gap: Duration,
 ) -> Result<(UnixMillis, SidebarSummary, UiPreferences), WebError> {

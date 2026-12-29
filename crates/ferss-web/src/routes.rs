@@ -1,5 +1,6 @@
 //! HTTP route handlers and shared query-parameter parsing helpers.
 
+pub mod admin;
 pub mod api;
 pub mod assets;
 pub mod auth;

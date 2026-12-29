@@ -2565,6 +2565,83 @@
     window.addEventListener("blur", () => closeContextMenu());
   }
 
+  /* Admin Dashboard Actions */
+  function initAdminActions() {
+    const main = qs("#main-content");
+    if (!main) return;
+
+    main.addEventListener("click", (event) => {
+      const purgeBtn = closestEl(event.target, "[data-admin-purge-feed]");
+      if (purgeBtn) {
+        event.preventDefault();
+        const username = purgeBtn.dataset.adminUsername || "";
+        const feedId = purgeBtn.dataset.adminPurgeFeed || "";
+        const title = purgeBtn.dataset.feedTitle || "this feed";
+        if (!username || !feedId) return;
+        openConfirmModal({
+          title: `Delete "${title}"?`,
+          message: `Permanently delete "${title}" and all of its entries and search hits for ${username}? This cannot be undone.`,
+          confirmLabel: "Delete feed & entries",
+          onConfirm: async () => {
+            const res = await api(
+              `/api/admin/users/${encodeURIComponent(username)}/feeds/${encodeURIComponent(feedId)}`,
+              { method: "DELETE" }
+            );
+            const removed = res?.entries_removed ?? 0;
+            toast(`Deleted "${title}" (${removed} ${removed === 1 ? "entry" : "entries"} removed)`);
+            window.location.reload();
+          },
+        });
+        return;
+      }
+
+      const clearBtn = closestEl(event.target, "[data-admin-clear-entries]");
+      if (clearBtn) {
+        event.preventDefault();
+        const username = clearBtn.dataset.adminClearEntries || "";
+        if (!username) return;
+        openConfirmModal({
+          title: `Clear all entries for "${username}"?`,
+          message: `Permanently remove all stored entries and search hits for ${username}? Subscriptions and folders will be kept.`,
+          confirmLabel: "Clear all entries",
+          onConfirm: async () => {
+            const res = await api(
+              `/api/admin/users/${encodeURIComponent(username)}/entries`,
+              { method: "DELETE" }
+            );
+            const removed = res?.entries_removed ?? 0;
+            toast(`Cleared ${removed} ${removed === 1 ? "entry" : "entries"} for ${username}`);
+            window.location.reload();
+          },
+        });
+        return;
+      }
+
+      const deleteBtn = closestEl(event.target, "[data-admin-delete-user]");
+      if (deleteBtn) {
+        event.preventDefault();
+        const username = deleteBtn.dataset.adminDeleteUser || "";
+        if (!username) return;
+        openConfirmModal({
+          title: `Delete user "${username}"?`,
+          message: `Permanently delete all feeds, entries, folders, search indexes, and disk data for ${username}? This cannot be undone.`,
+          confirmLabel: "Delete user",
+          onConfirm: async () => {
+            await api(`/api/admin/users/${encodeURIComponent(username)}`, {
+              method: "DELETE",
+            });
+            toast(`Deleted user "${username}"`);
+            if (window.location.pathname.startsWith("/admin/users/")) {
+              window.location.assign("/admin");
+            } else {
+              window.location.reload();
+            }
+          },
+        });
+      }
+    });
+  }
+
   applySidebarInitialState();
   initButtons();
   initReusableModals();
@@ -2574,6 +2651,7 @@
   initSidebarDragDrop();
   initSidebarContextMenu();
   initUnreadCountClickToMarkRead();
+  initAdminActions();
   initDelegatedInteractions();
   initScrollTracking();
   initInfiniteScroll();

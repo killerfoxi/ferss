@@ -5,9 +5,9 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use ferss_core::db::{
     ClearNewMarkersError, CreateFolderError, DeleteFolderError, ListFeedsError, ListFoldersError,
-    MarkAllReadError, PreferencesError, QueryStreamError, RenameFolderError, ReorderFoldersError,
-    SearchEntriesError, SessionError, SetEntriesReadError, SidebarSummaryError, SubscribeFeedError,
-    UnsubscribeFeedError, UpdateFeedError,
+    MarkAllReadError, PreferencesError, PurgeFeedError, QueryStreamError, RenameFolderError,
+    ReorderFoldersError, SearchEntriesError, SessionError, SetEntriesReadError,
+    SidebarSummaryError, SubscribeFeedError, UnsubscribeFeedError, UpdateFeedError,
 };
 use ferss_core::{
     DiscoverFeedsError, FetchFullTextError, ParseFeedTitleError, ParseFolderNameError,
@@ -17,6 +17,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::templates::layout;
+use crate::users::{
+    AdminClearEntriesError, AdminPurgeFeedError, AdminUsersError, DeleteUserError, ListUsersError,
+};
 
 /// Domain-classified error mapped cleanly to an HTTP status code.
 #[derive(Debug, Error)]
@@ -25,6 +28,12 @@ pub enum WebError {
     #[error("{message}")]
     BadRequest {
         /// Human-readable validation message.
+        message: String,
+    },
+    /// Authenticated caller lacks required permissions (`403 Forbidden`).
+    #[error("{message}")]
+    Forbidden {
+        /// Human-readable authorization message.
         message: String,
     },
     /// Requested resource does not exist (`404 Not Found`).
@@ -58,6 +67,14 @@ impl WebError {
     #[must_use]
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest {
+            message: message.into(),
+        }
+    }
+
+    /// Creates a `403 Forbidden` error.
+    #[must_use]
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden {
             message: message.into(),
         }
     }
@@ -99,6 +116,7 @@ impl WebError {
     pub const fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
+            Self::Forbidden { .. } => StatusCode::FORBIDDEN,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::BadGateway { .. } => StatusCode::BAD_GATEWAY,
@@ -111,6 +129,7 @@ impl WebError {
     pub const fn title(&self) -> &'static str {
         match self {
             Self::BadRequest { .. } => "Bad Request",
+            Self::Forbidden { .. } => "Forbidden",
             Self::NotFound { .. } => "Not Found",
             Self::Conflict { .. } => "Conflict",
             Self::BadGateway { .. } => "Upstream Error",
@@ -385,6 +404,49 @@ impl From<PreferencesError> for WebError {
 
 impl From<SearchEntriesError> for WebError {
     fn from(err: SearchEntriesError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<ListUsersError> for WebError {
+    fn from(err: ListUsersError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<AdminUsersError> for WebError {
+    fn from(err: AdminUsersError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<AdminPurgeFeedError> for WebError {
+    fn from(err: AdminPurgeFeedError) -> Self {
+        match err {
+            AdminPurgeFeedError::UserNotFound { .. }
+            | AdminPurgeFeedError::Purge(PurgeFeedError::NotFound { .. }) => {
+                Self::not_found(err.to_string())
+            }
+            AdminPurgeFeedError::List(_)
+            | AdminPurgeFeedError::OpenStore(_)
+            | AdminPurgeFeedError::Purge(_) => Self::internal(err.to_string()),
+        }
+    }
+}
+
+impl From<AdminClearEntriesError> for WebError {
+    fn from(err: AdminClearEntriesError) -> Self {
+        match err {
+            AdminClearEntriesError::UserNotFound { .. } => Self::not_found(err.to_string()),
+            AdminClearEntriesError::List(_)
+            | AdminClearEntriesError::OpenStore(_)
+            | AdminClearEntriesError::Clear(_) => Self::internal(err.to_string()),
+        }
+    }
+}
+
+impl From<DeleteUserError> for WebError {
+    fn from(err: DeleteUserError) -> Self {
         Self::internal(err.to_string())
     }
 }

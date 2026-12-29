@@ -24,7 +24,10 @@ pub use auth::{
     hash_password, parse_proxy_user_header, verify_password,
 };
 pub use error::{ApiError, PageError, WebError};
-pub use users::{ListUsersError, OpenUserStoreError, UserStoreManager};
+pub use users::{
+    AdminClearEntriesError, AdminPurgeFeedError, AdminUsersError, DeleteUserError, ListUsersError,
+    OpenUserStoreError, UserDetail, UserStoreManager, UserSummary,
+};
 
 /// Configuration controlling web UI session semantics, stream pagination, and authentication mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +156,25 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/stream/folder/{id}", get(routes::pages::stream_folder))
         .route("/stream/feed/{id}", get(routes::pages::stream_feed))
         .route("/search", get(routes::pages::search))
+        // Admin dashboard & management API
+        .route("/admin", get(routes::admin::admin_dashboard))
+        .route(
+            "/admin/users/{username}",
+            get(routes::admin::admin_user_detail),
+        )
+        .route("/api/admin/users", get(routes::admin::api_list_users))
+        .route(
+            "/api/admin/users/{username}",
+            get(routes::admin::api_user_detail).delete(routes::admin::api_delete_user),
+        )
+        .route(
+            "/api/admin/users/{username}/feeds/{feed_id}",
+            delete(routes::admin::api_purge_user_feed),
+        )
+        .route(
+            "/api/admin/users/{username}/entries",
+            delete(routes::admin::api_clear_user_entries),
+        )
         // JSON & fragment API
         .route("/api/discover", post(routes::api::discover))
         .route("/api/feeds", post(routes::api::subscribe_feed))
