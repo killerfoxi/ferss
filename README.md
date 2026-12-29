@@ -6,7 +6,7 @@
 
 <p align="center">A fast, local-first Google Reader replica in Rust, powered by pure-Rust <code>turso</code> and <code>tantivy</code>.</p>
 
-`ferss` is a single-binary feed reader that focuses on speed, clean reading, and keyboard navigation. It stores subscriptions, entries, and read state locally in an embedded `turso` database and indexes full text with an embedded `tantivy` engine. The web interface runs on `axum` with server-rendered `maud` HTML templates and lightweight embedded JavaScript, so it needs no Node or npm build pipeline.
+`ferss` is a single-binary feed reader that focuses on speed, clean reading, and keyboard navigation. The name combines Fe (the chemical symbol for iron, a nod to Rust) with RSS, and it also sounds like "Ferris", the Rust mascot. It stores subscriptions, entries, and read state locally in an embedded `turso` database and indexes full text with an embedded `tantivy` engine. The web interface runs on `axum` with server-rendered `maud` HTML templates and lightweight embedded JavaScript, so it needs no Node or npm build pipeline.
 
 ## Capabilities
 
