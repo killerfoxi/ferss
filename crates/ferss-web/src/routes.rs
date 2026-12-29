@@ -5,6 +5,7 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod pages;
+pub mod triage;
 
 use std::str::FromStr;
 
@@ -125,7 +126,7 @@ pub async fn load_stream_page(
     })
 }
 
-/// Parses a scope descriptor such as `"all"`, `"folder:<uuid>"`, or `"feed:<uuid>"`.
+/// Parses a scope descriptor such as `"all"`, `"filtered"`, `"folder:<uuid>"`, or `"feed:<uuid>"`.
 ///
 /// # Errors
 /// Returns [`WebError::BadRequest`] if the scope syntax or embedded UUID is invalid.
@@ -150,6 +151,6 @@ pub fn parse_scope_spec(raw: &str) -> Result<StreamScope, WebError> {
         return Ok(StreamScope::Feed(feed_id));
     }
     Err(WebError::bad_request(format!(
-        "unknown stream scope '{trimmed}'; expected 'all', 'folder:<id>', or 'feed:<id>'"
+        "unknown stream scope '{trimmed}'; expected 'all', 'filtered', 'folder:<id>', or 'feed:<id>'"
     )))
 }

@@ -4,14 +4,18 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use ferss_core::db::{
-    ClearNewMarkersError, CreateFolderError, DeleteFolderError, ListFeedsError, ListFoldersError,
+    ClearNewMarkersError, CreateFolderError, CreateTriageRuleError, DeleteFolderError,
+    DeleteTriageRuleError, ListFeedsError, ListFoldersError, ListTriageRulesError,
     MarkAllReadError, PreferencesError, PurgeFeedError, QueryStreamError, RenameFolderError,
     ReorderFoldersError, SearchEntriesError, SessionError, SetEntriesReadError,
-    SidebarSummaryError, SubscribeFeedError, UnsubscribeFeedError, UpdateFeedError,
+    SidebarSummaryError, SubscribeFeedError, UnmuteEntryError, UnsubscribeFeedError,
+    UpdateFeedError, UpdateTriageRuleError,
 };
 use ferss_core::{
-    DiscoverFeedsError, FetchFullTextError, ParseFeedTitleError, ParseFolderNameError,
-    ParseIdError, ParseUrlError, RefreshAllError, RefreshFeedError, SubscribeError,
+    ConfidenceOutOfRangeError, DiscoverFeedsError, FetchFullTextError, ParseFeedTitleError,
+    ParseFolderNameError, ParseIdError, ParseMatchFieldError, ParseRegexPatternError,
+    ParseRulePatternError, ParseTriageActionError, ParseUrlError, ReapplyTriageError,
+    RefreshAllError, RefreshFeedError, SubscribeError,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -448,6 +452,95 @@ impl From<AdminClearEntriesError> for WebError {
 
 impl From<DeleteUserError> for WebError {
     fn from(err: DeleteUserError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<ConfidenceOutOfRangeError> for WebError {
+    fn from(err: ConfidenceOutOfRangeError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<ParseRulePatternError> for WebError {
+    fn from(err: ParseRulePatternError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<ParseRegexPatternError> for WebError {
+    fn from(err: ParseRegexPatternError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<ParseTriageActionError> for WebError {
+    fn from(err: ParseTriageActionError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<ParseMatchFieldError> for WebError {
+    fn from(err: ParseMatchFieldError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<CreateTriageRuleError> for WebError {
+    fn from(err: CreateTriageRuleError) -> Self {
+        match err {
+            CreateTriageRuleError::FeedNotFound { .. } => Self::not_found(err.to_string()),
+            CreateTriageRuleError::SerializeMatcher(_)
+            | CreateTriageRuleError::Database(_)
+            | CreateTriageRuleError::SyncEvent(_) => Self::internal(err.to_string()),
+        }
+    }
+}
+
+impl From<UpdateTriageRuleError> for WebError {
+    fn from(err: UpdateTriageRuleError) -> Self {
+        match err {
+            UpdateTriageRuleError::NotFound { .. } | UpdateTriageRuleError::FeedNotFound { .. } => {
+                Self::not_found(err.to_string())
+            }
+            UpdateTriageRuleError::SerializeMatcher(_)
+            | UpdateTriageRuleError::Database(_)
+            | UpdateTriageRuleError::Decode(_)
+            | UpdateTriageRuleError::SyncEvent(_) => Self::internal(err.to_string()),
+        }
+    }
+}
+
+impl From<DeleteTriageRuleError> for WebError {
+    fn from(err: DeleteTriageRuleError) -> Self {
+        match err {
+            DeleteTriageRuleError::NotFound { .. } => Self::not_found(err.to_string()),
+            DeleteTriageRuleError::Database(_) | DeleteTriageRuleError::SyncEvent(_) => {
+                Self::internal(err.to_string())
+            }
+        }
+    }
+}
+
+impl From<ListTriageRulesError> for WebError {
+    fn from(err: ListTriageRulesError) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<UnmuteEntryError> for WebError {
+    fn from(err: UnmuteEntryError) -> Self {
+        match err {
+            UnmuteEntryError::NotFound { .. } => Self::not_found(err.to_string()),
+            UnmuteEntryError::Database(_)
+            | UnmuteEntryError::Decode(_)
+            | UnmuteEntryError::SyncEvent(_) => Self::internal(err.to_string()),
+        }
+    }
+}
+
+impl From<ReapplyTriageError> for WebError {
+    fn from(err: ReapplyTriageError) -> Self {
         Self::internal(err.to_string())
     }
 }

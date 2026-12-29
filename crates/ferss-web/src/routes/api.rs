@@ -694,7 +694,9 @@ fn parse_optional_folder_id(raw: Option<&str>) -> Result<Option<FolderId>, WebEr
 }
 
 /// Distinguishes omitted JSON keys (`Unchanged`) from explicit `null` (`Clear`) and values.
-fn deserialize_patch_field<'de, D>(deserializer: D) -> Result<PatchField<String>, D::Error>
+pub(super) fn deserialize_patch_field<'de, D>(
+    deserializer: D,
+) -> Result<PatchField<String>, D::Error>
 where
     D: Deserializer<'de>,
 {

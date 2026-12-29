@@ -6,9 +6,10 @@ pub mod login;
 pub mod overview;
 pub mod search;
 pub mod stream;
+pub mod triage;
 
 use ferss_core::{
-    Feed, ReadFilter, SortOrder, StreamEntry, StreamScope, StreamViewMode, UnixMillis,
+    Feed, FilterState, ReadFilter, SortOrder, StreamEntry, StreamScope, StreamViewMode, UnixMillis,
 };
 use maud::{Html, html};
 
@@ -56,7 +57,7 @@ pub const fn scope_kind(scope: StreamScope) -> &'static str {
     }
 }
 
-/// Returns the serialized `scope` specifier (`"all"`, `"folder:<id>"`, or `"feed:<id>"`).
+/// Returns the serialized `scope` specifier (`"all"`, `"filtered"`, `"folder:<id>"`, or `"feed:<id>"`).
 #[must_use]
 pub fn scope_spec(scope: StreamScope) -> String {
     match scope {
@@ -183,6 +184,7 @@ fn entry_header(entry: &StreamEntry, title: &str, rel_time: &str) -> Html {
                 }
                 span.entry-sep aria-hidden="true" { "·" }
                 time.entry-time datetime=(entry.published_at.as_millis()) { (rel_time) }
+                (triage_badge(entry))
             }
             h2.entry-title {
                 @if let Some(url) = &entry.url {
@@ -192,6 +194,24 @@ fn entry_header(entry: &StreamEntry, title: &str, rel_time: &str) -> Html {
                 }
             }
         }
+    }
+}
+
+/// Renders a Highlighted or Muted status pill for triaged entries.
+#[must_use]
+pub fn triage_badge(entry: &StreamEntry) -> Html {
+    match entry.filter_state {
+        FilterState::Normal => html! {},
+        FilterState::Highlighted => html! {
+            span.triage-badge.triage-badge-highlight title=[entry.filter_reason.as_deref()] {
+                "★ Highlighted"
+            }
+        },
+        FilterState::Muted => html! {
+            span.triage-badge.triage-badge-muted title=[entry.filter_reason.as_deref()] {
+                "Muted"
+            }
+        },
     }
 }
 

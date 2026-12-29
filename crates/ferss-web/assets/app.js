@@ -130,6 +130,7 @@
   function applyCounts(counts) {
     if (!counts) return;
     setBadgeCount(qs("#sidebar-total-unread"), counts.total_unread);
+    setBadgeCount(qs("#sidebar-total-filtered"), counts.total_filtered);
 
     const overviewUnread = qs("#overview-total-unread");
     if (overviewUnread) overviewUnread.textContent = String(counts.total_unread);
@@ -163,6 +164,11 @@
     const activeScopeId = streamContainer?.dataset.scopeId || "";
     if (activeScope === "all") {
       setStreamHeaderCount(counts.total_unread);
+    } else if (activeScope === "filtered") {
+      const headerCount = qs(".stream-header .header-count");
+      if (headerCount) {
+        headerCount.textContent = `${Math.max(0, Number(counts.total_filtered) || 0)} muted`;
+      }
     }
 
     for (const folderOv of counts.folders || []) {
@@ -1726,6 +1732,14 @@
       const actionBtn = event.target.closest("[data-action]");
       if (actionBtn) {
         const article = actionBtn.closest(".entry");
+        if (actionBtn.dataset.action === "unmute") {
+          event.preventDefault();
+          event.stopPropagation();
+          const entryId =
+            actionBtn.dataset.unmuteEntryId || article?.dataset.entryId || "";
+          if (entryId) unmuteEntry(entryId, article, actionBtn);
+          return;
+        }
         if (actionBtn.dataset.action === "toggle-read") {
           event.preventDefault();
           toggleEntryRead(article, null, { fromUserToggle: true });
@@ -2568,6 +2582,219 @@
     window.addEventListener("blur", () => closeContextMenu());
   }
 
+  async function unmuteEntry(entryId, article, triggerBtn) {
+    if (!entryId) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const res = await api(`/api/entries/${encodeURIComponent(entryId)}/unmute`, {
+        method: "POST",
+      });
+      applyCounts(res?.counts);
+      const container = getStreamContainer();
+      if (container?.dataset.scope === "filtered") {
+        if (article) article.remove();
+        const list = qs("#entries-list");
+        if (list && !qs(".entry", list)) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          const h2 = document.createElement("h2");
+          h2.textContent = "No muted entries";
+          const p = document.createElement("p");
+          p.textContent =
+            "Entries muted by your triage rules appear here so you can audit or unmute them.";
+          const link = document.createElement("a");
+          link.className = "btn";
+          link.href = "/filters";
+          link.textContent = "Manage filter rules";
+          empty.append(h2, p, link);
+          list.replaceWith(empty);
+        }
+      } else if (article) {
+        article.dataset.filterState = "normal";
+        article.classList.remove("is-muted");
+        for (const badge of qsa(".triage-badge-muted", article)) badge.remove();
+        for (const btn of qsa('[data-action="unmute"]', article)) btn.remove();
+        qs(".entry-row", article)?.classList.remove("has-unmute");
+        updateEntryReadDom(article, false);
+      }
+      toast("Entry unmuted and restored to unread");
+    } catch (err) {
+      if (triggerBtn) triggerBtn.disabled = false;
+      toast(err.message, { type: "error" });
+    }
+  }
+
+  function initTriageControls() {
+    const form = qs("#triage-rule-form");
+    const kindSelect = qs("#rule-matcher-kind");
+    const fieldRow = qs("#rule-field-row");
+    const thresholdRow = qs("#rule-threshold-row");
+    const thresholdInput = qs("#rule-threshold");
+    const thresholdValue = qs("#rule-threshold-value");
+    const patternLabel = qs("#rule-pattern-label");
+    const patternInput = qs("#rule-pattern");
+    const errorEl = qs("#triage-form-error");
+
+    function syncMatcherInputs() {
+      if (!kindSelect) return;
+      const kind = kindSelect.value;
+      const showField = kind === "keyword" || kind === "regex";
+      const showThreshold = kind === "semantic";
+      if (fieldRow) fieldRow.hidden = !showField;
+      if (thresholdRow) thresholdRow.hidden = !showThreshold;
+      if (patternLabel) {
+        patternLabel.textContent =
+          kind === "semantic"
+            ? "Criterion"
+            : kind === "regex"
+              ? "Regex pattern"
+              : kind === "author"
+                ? "Author substring"
+                : "Keyword / phrase";
+      }
+      if (patternInput) {
+        patternInput.placeholder =
+          kind === "semantic"
+            ? "e.g. deep technical postmortem or benchmarks"
+            : kind === "regex"
+              ? "e.g. \\bsponsored\\b"
+              : kind === "author"
+                ? "e.g. Editorial Bot"
+                : "e.g. sponsored, giveaway";
+      }
+    }
+
+    if (kindSelect) {
+      syncMatcherInputs();
+      kindSelect.addEventListener("change", syncMatcherInputs);
+    }
+
+    if (thresholdInput && thresholdValue) {
+      const updatePct = () => {
+        const pct = Math.round((Number(thresholdInput.value) || 0.75) * 100);
+        thresholdValue.textContent = `${pct}%`;
+      };
+      updatePct();
+      thresholdInput.addEventListener("input", updatePct);
+    }
+
+    if (form) {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        hideFormError(errorEl);
+        const name = qs("#rule-name")?.value.trim() || "";
+        const feedId = qs("#rule-feed-id")?.value.trim() || "";
+        const action = qs("#rule-action")?.value || "mute";
+        const kind = kindSelect?.value || "keyword";
+        const field = qs("#rule-field")?.value || "any";
+        const pattern = patternInput?.value.trim() || "";
+        const threshold = Number(thresholdInput?.value || "0.75");
+
+        let matcher;
+        if (kind === "keyword") {
+          matcher = { kind: "keyword", pattern, field };
+        } else if (kind === "regex") {
+          matcher = { kind: "regex", pattern, field };
+        } else if (kind === "author") {
+          matcher = { kind: "author", pattern };
+        } else {
+          matcher = { kind: "semantic", criterion: pattern, threshold };
+        }
+
+        const submitBtn = qs("#btn-add-rule");
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Adding…";
+        }
+        try {
+          await api("/api/triage/rules", {
+            method: "POST",
+            body: {
+              name,
+              feed_id: feedId || null,
+              action,
+              matcher,
+              enabled: true,
+            },
+          });
+          window.location.reload();
+        } catch (err) {
+          showFormError(errorEl, err.message);
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "Add rule";
+          }
+        }
+      });
+    }
+
+    const reapplyBtn = qs("#btn-reapply-triage");
+    if (reapplyBtn) {
+      reapplyBtn.addEventListener("click", async () => {
+        const prevText = reapplyBtn.textContent;
+        reapplyBtn.disabled = true;
+        reapplyBtn.textContent = "Applying…";
+        try {
+          const data = await api("/api/triage/reapply", { method: "POST" });
+          applyCounts(data?.counts);
+          const stats = data?.stats || {};
+          const evaluated = stats.evaluated ?? 0;
+          const highlighted = stats.highlighted ?? 0;
+          const muted = stats.muted ?? 0;
+          toast(
+            `Evaluated ${evaluated} entries: ${highlighted} highlighted, ${muted} muted`
+          );
+        } catch (err) {
+          toast(err.message, { type: "error" });
+        } finally {
+          reapplyBtn.disabled = false;
+          reapplyBtn.textContent = prevText || "Apply rules to recent entries";
+        }
+      });
+    }
+
+    const main = qs("#main-content");
+    if (main) {
+      main.addEventListener("click", async (event) => {
+        const toggleBtn = closestEl(event.target, "[data-toggle-rule-id]");
+        if (toggleBtn) {
+          const ruleId = toggleBtn.dataset.toggleRuleId || "";
+          const currentlyEnabled = toggleBtn.dataset.ruleEnabled === "true";
+          if (!ruleId) return;
+          toggleBtn.disabled = true;
+          try {
+            await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
+              method: "PATCH",
+              body: { enabled: !currentlyEnabled },
+            });
+            window.location.reload();
+          } catch (err) {
+            toggleBtn.disabled = false;
+            toast(err.message, { type: "error" });
+          }
+          return;
+        }
+
+        const deleteBtn = closestEl(event.target, "[data-delete-rule-id]");
+        if (deleteBtn) {
+          const ruleId = deleteBtn.dataset.deleteRuleId || "";
+          if (!ruleId) return;
+          deleteBtn.disabled = true;
+          try {
+            await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
+              method: "DELETE",
+            });
+            window.location.reload();
+          } catch (err) {
+            deleteBtn.disabled = false;
+            toast(err.message, { type: "error" });
+          }
+        }
+      });
+    }
+  }
+
   /* Admin Dashboard Actions */
   function initAdminActions() {
     const main = qs("#main-content");
@@ -2655,6 +2882,7 @@
   initSidebarContextMenu();
   initUnreadCountClickToMarkRead();
   initAdminActions();
+  initTriageControls();
   initDelegatedInteractions();
   initScrollTracking();
   initInfiniteScroll();

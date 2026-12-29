@@ -72,8 +72,29 @@ enum Command {
         #[command(flatten)]
         paths: PathArgs,
     },
+    /// Manage local ML triage classifier models.
+    Models {
+        #[command(subcommand)]
+        action: ModelsCommand,
+    },
     /// Read a password from stdin and output an Argon2id PHC hash for `config.toml`.
     HashPassword,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    /// Download a Hugging Face model into `<data_dir>/models/`.
+    Pull {
+        /// Optional Hugging Face `<org>/<name>` model ID (defaults to configured model).
+        model: Option<String>,
+        #[command(flatten)]
+        paths: PathArgs,
+    },
+    /// List installed local ML models under `<data_dir>/models/`.
+    List {
+        #[command(flatten)]
+        paths: PathArgs,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -150,6 +171,14 @@ async fn main() -> Result<()> {
             unread,
             paths,
         } => commands::search(load_for_cli(None, None, paths)?, &query, limit, unread).await,
+        Command::Models { action } => match action {
+            ModelsCommand::Pull { model, paths } => {
+                commands::models_pull(load_for_cli(None, None, paths)?, model.as_deref()).await
+            }
+            ModelsCommand::List { paths } => {
+                commands::models_list(&load_for_cli(None, None, paths)?)
+            }
+        },
         Command::HashPassword => commands::hash_password_cmd(),
     }
 }

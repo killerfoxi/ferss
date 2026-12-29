@@ -170,8 +170,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         // HTML pages
         .route("/", get(routes::pages::overview))
         .route("/stream/all", get(routes::pages::stream_all))
+        .route("/stream/filtered", get(routes::triage::stream_filtered))
         .route("/stream/folder/{id}", get(routes::pages::stream_folder))
         .route("/stream/feed/{id}", get(routes::pages::stream_feed))
+        .route("/filters", get(routes::triage::filters_page))
         .route("/search", get(routes::pages::search))
         // Admin dashboard & management API
         .route("/admin", get(routes::admin::admin_dashboard))
@@ -208,6 +210,19 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/entries/{id}/full-text",
             post(routes::api::fetch_full_text),
         )
+        .route(
+            "/api/entries/{id}/unmute",
+            post(routes::triage::api_unmute_entry),
+        )
+        .route(
+            "/api/triage/rules",
+            get(routes::triage::api_list_rules).post(routes::triage::api_create_rule),
+        )
+        .route(
+            "/api/triage/rules/{id}",
+            patch(routes::triage::api_update_rule).delete(routes::triage::api_delete_rule),
+        )
+        .route("/api/triage/reapply", post(routes::triage::api_reapply))
         .route("/api/stream/entries", get(routes::api::stream_entries))
         .route(
             "/api/stream/mark-all-read",

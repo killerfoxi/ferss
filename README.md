@@ -16,6 +16,10 @@ The interface keeps dense feed reading predictable. A Home Overview shows unread
 
 All feed HTML passes through strict sanitization that strips scripts, forms, event handlers, unsafe URL schemes, and tracking pixels. Images load directly with `no-referrer` and lazy loading. You can run on-demand Readability-style full-article extraction for any entry, or turn on automatic extraction per feed.
 
+Built-in entry triage rules let you automatically highlight important posts or mute noise globally or per feed. Deterministic keyword, regex, and author rules run on every build with zero ML dependencies. Muted entries are auto-marked read and remain auditable in the **Filtered** stream (`/stream/filtered`) with one-click unmute. Manage rules, inspect engine status, and reapply rules to recent entries at `/filters`.
+
+An optional embedded local ML classifier (`--features local-ml`, or `--features local-ml-metal` for Apple Silicon Metal acceleration) adds semantic zero-shot rules powered by pure-Rust `candle`. Model weights load lazily on first semantic evaluation and unload automatically after an idle period.
+
 A background poller refreshes feeds with conditional HTTP headers (`ETag`, `Last-Modified`, and `Retry-After`) and applies exponential backoff on repeated failures. An hourly retention pruner removes old read entries while keeping unread entries safe, and it records pruned entry identifiers so feeds do not re-insert them. Every state change also appends to a local `sync_events` log keyed by deterministic entry identifiers to support future multi-device sync without schema changes.
 
 ## Quick Start
@@ -44,7 +48,7 @@ Open `http://127.0.0.1:8080` in your browser. Press `a` to subscribe to a feed, 
 
 ## CLI Usage
 
-The `ferss` binary provides five subcommands. The `serve`, `add`, `refresh`, and `search` subcommands also accept `--data-dir <PATH>` and `--config <PATH>` to override the default XDG locations.
+The `ferss` binary provides six subcommands. The `serve`, `add`, `refresh`, `search`, and `models` subcommands also accept `--data-dir <PATH>` and `--config <PATH>` to override the default XDG locations.
 
 ```sh
 # Start the web server, background poller, and retention pruner
@@ -59,11 +63,15 @@ ferss refresh [TARGET] [--data-dir <PATH>] [--config <PATH>]
 # Query the embedded Tantivy full-text search index
 ferss search <QUERY> [--limit <N>] [--unread] [--data-dir <PATH>] [--config <PATH>]
 
+# Download or list local ML classifier models under <data-dir>/models/
+ferss models pull [MODEL] [--data-dir <PATH>] [--config <PATH>]
+ferss models list [--data-dir <PATH>] [--config <PATH>]
+
 # Read a password from stdin and print an Argon2id PHC hash for config.toml
 ferss hash-password
 ```
 
-In `ferss add`, use `--full-text` to extract full article bodies on future polls, and use `--pick <INDEX>` (1-based) to select a candidate when a URL yields multiple feeds. In `ferss search`, `--limit` defaults to `20`.
+In `ferss add`, use `--full-text` to extract full article bodies on future polls, and use `--pick <INDEX>` (1-based) to select a candidate when a URL yields multiple feeds. In `ferss search`, `--limit` defaults to `20`. In `ferss models pull`, omitting `MODEL` downloads the model configured in `[triage.local]`.
 
 ## Configuration and Remote Access
 
@@ -103,7 +111,18 @@ max_read_per_feed = 500
 
 [session]
 new_since_gap_minutes = 30
+
+[triage]
+enabled = true # Gates optional Tier 1 local ML; Tier 0 rules remain active when defined
+
+[triage.local]
+enabled = false
+device = "auto" # "auto", "cpu", or "gpu"
+model = "MoritzLaurer/ModernBERT-base-zeroshot-v2.0"
+idle_unload_seconds = 300 # 0 disables idle unloading
 ```
+
+To enable local semantic rules, build with `--features local-ml` (or `--features local-ml-metal` on Apple Silicon), keep `[triage] enabled = true`, set `[triage.local] enabled = true`, and run `ferss models pull` to download the model weights. Setting `[triage] enabled = false` disables local ML initialization while deterministic Tier 0 rules remain active whenever rules exist. If the binary is built without `local-ml` or weights are missing, `ferss` logs a warning and keeps running deterministic Tier 0 rules.
 
 By default, `server.bind` is loopback (`127.0.0.1`) with no authentication, so `ferss` runs without a login prompt. Before you expose `ferss` over Tailscale or a local network, enable either built-in single-user password login or trusted reverse-proxy authentication. You cannot enable both modes at the same time.
 

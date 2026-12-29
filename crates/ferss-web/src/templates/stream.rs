@@ -1,14 +1,14 @@
 //! Stream view templates for All Items, Folder, and Feed views (Expanded & List modes).
 
 use ferss_core::{
-    Feed, Folder, ReadFilter, SidebarSummary, SortOrder, StreamEntry, StreamScope, StreamViewMode,
-    UnixMillis,
+    Feed, FilterState, Folder, ReadFilter, SidebarSummary, SortOrder, StreamEntry, StreamScope,
+    StreamViewMode, UnixMillis,
 };
 use maud::{Html, html};
 
 use super::{
     RawHtml, entry_display_title, entry_header, format_relative_time, list_snippet, scope_kind,
-    stream_url,
+    stream_url, triage_badge,
 };
 
 /// Context describing which stream scope header to render.
@@ -18,6 +18,11 @@ pub enum StreamHeader<'a> {
     All {
         /// Total unread count across all feeds.
         total_unread: u64,
+    },
+    /// Filtered audit stream listing muted entries.
+    Filtered {
+        /// Total muted count across all feeds.
+        total_filtered: u64,
     },
     /// Single folder stream with inline rename/delete controls.
     Folder {
@@ -43,6 +48,7 @@ impl StreamHeader<'_> {
     pub const fn scope(&self) -> StreamScope {
         match self {
             Self::All { .. } => StreamScope::All,
+            Self::Filtered { .. } => StreamScope::Filtered,
             Self::Folder { folder, .. } => StreamScope::Folder(folder.id),
             Self::Feed { feed, .. } => StreamScope::Feed(feed.id),
         }
@@ -93,7 +99,11 @@ pub fn render(page: &StreamPage<'_>) -> Html {
 
             @if page.entries.is_empty() {
                 div.empty-state {
-                    @if page.filter == ReadFilter::UnreadOnly {
+                    @if scope == StreamScope::Filtered {
+                        h2 { "No muted entries" }
+                        p { "Entries muted by your triage rules appear here so you can audit or unmute them." }
+                        a.btn href="/filters" { "Manage filter rules" }
+                    } @else if page.filter == ReadFilter::UnreadOnly {
                         h2 { "All caught up" }
                         p { "No unread entries in this view." }
                         a.btn href=(stream_url(scope, page.view, ReadFilter::All, page.sort)) {
@@ -147,6 +157,17 @@ fn render_scope_header(header: &StreamHeader<'_>) -> Html {
                 div.stream-title-row {
                     h1.page-title { "All Items" }
                     span.header-count { (total_unread) " unread" }
+                }
+            }
+        },
+        StreamHeader::Filtered { total_filtered } => html! {
+            header.stream-header {
+                div.stream-title-row {
+                    div.stream-title-group {
+                        h1.page-title { "Filtered" }
+                        span.header-count { (total_filtered) " muted" }
+                    }
+                    a.btn.btn-sm href="/filters" { "Manage rules →" }
                 }
             }
         },
@@ -270,6 +291,12 @@ fn render_feed_settings_popover(feed: &Feed, summary: &SidebarSummary) -> Html {
                         }
                     }
 
+                    p.settings-meta {
+                        a.muted-link href=(format!("/filters?feed={}", feed.id)) {
+                            "Filter rules for this feed →"
+                        }
+                    }
+
                     div.settings-actions {
                         button.btn.btn-sm.btn-primary type="submit" { "Save" }
                         button #btn-feed-refresh.btn.btn-sm
@@ -298,6 +325,9 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
     let title = entry_display_title(&entry.title);
     let rel_time = format_relative_time(entry.published_at, now);
 
+    let is_highlighted = entry.filter_state == FilterState::Highlighted;
+    let is_muted = entry.filter_state == FilterState::Muted;
+
     html! {
         article.entry
             .is-read[is_read]
@@ -307,11 +337,14 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
             .is-collapsed[!is_expanded]
             .is-active[active]
             .is-showing-full-text[has_full_text]
+            .is-highlighted[is_highlighted]
+            .is-muted[is_muted]
             id=(format!("entry-{}", entry.id))
             data-entry-id=(entry.id)
             data-feed-id=(entry.feed_id)
             data-read=(is_read)
             data-new=(entry.is_new)
+            data-filter-state=(entry.filter_state.as_str())
             data-url=[entry.url.as_ref().map(AsRef::as_ref)]
             data-fetched-at=(entry.fetched_at.as_millis())
             data-has-full-text=(has_full_text)
@@ -328,8 +361,9 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
 
 fn render_entry_row(entry: &StreamEntry, title: &str, rel_time: &str) -> Html {
     let snippet = list_snippet(&entry.plain_text);
+    let is_muted = entry.filter_state == FilterState::Muted;
     html! {
-        div.entry-row data-toggle-expand {
+        div.entry-row.has-unmute[is_muted] data-toggle-expand {
             span.entry-row-feed {
                 @if entry.is_new {
                     span.new-dot title="New since last visit" aria-label="New" {}
@@ -337,9 +371,20 @@ fn render_entry_row(entry: &StreamEntry, title: &str, rel_time: &str) -> Html {
                 (entry.feed_title.as_str())
             }
             span.entry-row-main {
+                (triage_badge(entry))
                 span.entry-row-title { (title) }
                 @if !snippet.is_empty() {
                     span.entry-row-snippet { " — " (snippet) }
+                }
+            }
+            @if is_muted {
+                button.btn.btn-sm.entry-action-unmute.entry-row-unmute
+                    type="button"
+                    data-action="unmute"
+                    data-unmute-entry-id=(entry.id)
+                    title="Unmute and restore to unread"
+                {
+                    "Unmute"
                 }
             }
             time.entry-row-time datetime=(entry.published_at.as_millis()) { (rel_time) }
@@ -373,6 +418,16 @@ fn render_entry_expandable(
             }
 
             footer.entry-actions {
+                @if entry.filter_state == FilterState::Muted {
+                    button.btn.btn-sm.entry-action-unmute
+                        type="button"
+                        data-action="unmute"
+                        data-unmute-entry-id=(entry.id)
+                        title="Unmute and restore to unread"
+                    {
+                        "Unmute"
+                    }
+                }
                 button.btn.btn-sm.entry-action-read
                     type="button"
                     data-action="toggle-read"

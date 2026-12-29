@@ -11,7 +11,7 @@ use ferss_core::db::{
 use ferss_core::{
     BuildHttpClientError, ClearEntriesStats, FeedHttpClient, FeedHttpClientConfig, FeedId,
     PollerConfig, PurgeFeedStats, ReaderService, RetentionPolicy, SidebarSummary, Store,
-    StoreStats, UnixMillis, Username,
+    StoreStats, TriageEngine, UnixMillis, Username,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -149,6 +149,7 @@ pub struct UserStoreManager {
     poller_config: PollerConfig,
     retention_policy: RetentionPolicy,
     http_client: FeedHttpClient,
+    triage: Arc<TriageEngine>,
     stores: RwLock<BTreeMap<Username, Arc<ReaderService>>>,
     open_lock: Mutex<()>,
 }
@@ -174,9 +175,17 @@ impl UserStoreManager {
             poller_config,
             retention_policy,
             http_client,
+            triage: Arc::new(TriageEngine::tier0_only()),
             stores: RwLock::new(BTreeMap::new()),
             open_lock: Mutex::new(()),
         })
+    }
+
+    /// Configures a shared [`TriageEngine`] reused across all per-user [`ReaderService`] handles.
+    #[must_use]
+    pub fn with_triage(mut self, triage: Arc<TriageEngine>) -> Self {
+        self.triage = triage;
+        self
     }
 
     /// Returns the root directory containing isolated per-user stores.
@@ -212,12 +221,15 @@ impl UserStoreManager {
                 source,
             }
         })?);
-        let service = Arc::new(ReaderService::new(
-            store,
-            self.http_client.clone(),
-            self.poller_config,
-            self.retention_policy,
-        ));
+        let service = Arc::new(
+            ReaderService::new(
+                store,
+                self.http_client.clone(),
+                self.poller_config,
+                self.retention_policy,
+            )
+            .with_triage(Arc::clone(&self.triage)),
+        );
         self.stores
             .write()
             .await
@@ -485,6 +497,7 @@ impl UserStoreManager {
                 tracing::warn!(user = %username, error = %err, "background feed poll failed");
             }
         }
+        self.triage.maybe_unload_idle();
     }
 
     async fn prune_all_users(&self) {

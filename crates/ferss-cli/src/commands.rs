@@ -7,14 +7,60 @@ use std::sync::Arc;
 
 use color_eyre::eyre::{Result, WrapErr, bail};
 use ferss_core::{
-    FeedHttpClient, FeedHttpClientConfig, FeedId, FeedUrl, FolderName, ReadFilter, ReaderService,
-    RefreshOutcome, RefreshStatus, SearchQuery, Store, StreamScope, UnixMillis,
+    FeedHttpClient, FeedHttpClientConfig, FeedId, FeedUrl, FolderName, ModelId, ReadFilter,
+    ReaderService, RefreshOutcome, RefreshStatus, SearchQuery, Store, StreamScope, TriageEngine,
+    UnixMillis, download_hf_model, list_installed_models,
 };
 use ferss_web::{AuthMode, UserStoreManager, WebState, hash_password};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::ResolvedConfig;
+
+fn build_triage_engine(resolved: &ResolvedConfig) -> Arc<TriageEngine> {
+    if !resolved.app.triage.enabled {
+        if resolved.app.triage.local.enabled {
+            tracing::info!(
+                "[triage] enabled = false disables local ML classification; deterministic Tier 0 rules remain active when rules exist"
+            );
+        }
+        return Arc::new(TriageEngine::tier0_only());
+    }
+    if !resolved.app.triage.local.enabled {
+        return Arc::new(TriageEngine::tier0_only());
+    }
+
+    #[cfg(feature = "local-ml")]
+    {
+        let ml_config = resolved.local_ml_config();
+        match ferss_core::ModernBertNliScorer::new(ml_config.clone()) {
+            Ok(scorer) => {
+                tracing::info!(
+                    model = %ml_config.model,
+                    device = scorer.active_device().label(),
+                    model_dir = %ml_config.model_dir.display(),
+                    "local ML triage classifier initialized (lazy load enabled)"
+                );
+                Arc::new(TriageEngine::with_semantic_scorer(Arc::new(scorer)))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to initialize local ML triage classifier; falling back to Tier 0 rules"
+                );
+                Arc::new(TriageEngine::tier0_only())
+            }
+        }
+    }
+
+    #[cfg(not(feature = "local-ml"))]
+    {
+        tracing::warn!(
+            "[triage.local] enabled = true requires building ferss with --features local-ml (or --features local-ml-metal on Apple Silicon); falling back to Tier 0 rules"
+        );
+        Arc::new(TriageEngine::tier0_only())
+    }
+}
 
 async fn open_service(resolved: &ResolvedConfig) -> Result<Arc<ReaderService>> {
     let store = Arc::new(
@@ -29,12 +75,11 @@ async fn open_service(resolved: &ResolvedConfig) -> Result<Arc<ReaderService>> {
         ..FeedHttpClientConfig::default()
     })
     .wrap_err("failed to build HTTP client")?;
-    Ok(Arc::new(ReaderService::new(
-        store,
-        client,
-        poller_config,
-        resolved.retention_policy(),
-    )))
+    let triage = build_triage_engine(resolved);
+    Ok(Arc::new(
+        ReaderService::new(store, client, poller_config, resolved.retention_policy())
+            .with_triage(triage),
+    ))
 }
 
 /// Starts the HTTP server, background poller, and retention pruner until Ctrl+C or SIGTERM.
@@ -61,13 +106,15 @@ pub async fn serve(resolved: ResolvedConfig) -> Result<()> {
     let (state, bg_handle) = match &web_config.auth {
         AuthMode::TrustedProxy(_) => {
             let users_root = resolved.data_dir.join("users");
+            let triage = build_triage_engine(&resolved);
             let manager = Arc::new(
                 UserStoreManager::new(
                     users_root,
                     resolved.poller_config(),
                     resolved.retention_policy(),
                 )
-                .wrap_err("failed to initialize multi-user store manager")?,
+                .wrap_err("failed to initialize multi-user store manager")?
+                .with_triage(triage),
             );
             let bg = manager.spawn_background_tasks(shutdown_rx.clone());
             let state = Arc::new(WebState::new_multi_user(manager, web_config));
@@ -287,6 +334,91 @@ pub async fn search(resolved: ResolvedConfig, query: &str, limit: u32, unread: b
         );
     }
     Ok(())
+}
+
+/// Downloads a Hugging Face classifier model into `<data_dir>/models/<org>--<name>/`.
+pub async fn models_pull(resolved: ResolvedConfig, model: Option<&str>) -> Result<()> {
+    let model_id = match model {
+        Some(raw) => ModelId::parse(raw).wrap_err_with(|| format!("invalid model id '{raw}'"))?,
+        None => resolved.app.triage.local.model.clone(),
+    };
+    println!("Downloading model {model_id}...");
+    let target_dir = download_hf_model(&resolved.data_dir, &model_id)
+        .await
+        .wrap_err_with(|| format!("failed to download model '{model_id}'"))?;
+    let total_bytes = list_installed_models(&resolved.data_dir)
+        .ok()
+        .and_then(|models| {
+            models
+                .into_iter()
+                .find(|entry| entry.path == target_dir)
+                .map(|entry| entry.total_bytes)
+        })
+        .unwrap_or(0);
+    println!(
+        "Installed {model_id} at {} ({})",
+        target_dir.display(),
+        format_bytes(total_bytes)
+    );
+    Ok(())
+}
+
+/// Lists installed local ML models discovered under `<data_dir>/models/`.
+pub fn models_list(resolved: &ResolvedConfig) -> Result<()> {
+    let models = list_installed_models(&resolved.data_dir).wrap_err_with(|| {
+        format!(
+            "failed to list models in {}",
+            resolved.models_dir().display()
+        )
+    })?;
+    if models.is_empty() {
+        println!(
+            "No models installed in {}. Run `ferss models pull` to download {}.",
+            resolved.models_dir().display(),
+            resolved.app.triage.local.model
+        );
+        return Ok(());
+    }
+
+    let active_slug = resolved.app.triage.local.model.dir_slug();
+    for entry in models {
+        let model_name = entry.dir_name.replace("--", "/");
+        let active_tag = if entry.dir_name == active_slug {
+            " [active]"
+        } else {
+            ""
+        };
+        let completeness = if entry.is_complete {
+            ""
+        } else {
+            " (incomplete)"
+        };
+        println!(
+            "{model_name} — {}{active_tag}{completeness}",
+            format_bytes(entry.total_bytes)
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "human-readable byte formatting does not require exact f64 precision above 2^53"
+)]
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Reads a password from stdin and prints its Argon2id PHC hash to stdout.

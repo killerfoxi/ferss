@@ -6,7 +6,12 @@ use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ferss_core::{ParseUsernameError, PollerConfig, RetentionPolicy, Username};
+use ferss_core::{
+    DEFAULT_LOCAL_MODEL_ID, LocalDevicePreference, ModelId, ParseUsernameError, PollerConfig,
+    RetentionPolicy, Username,
+};
+#[cfg(any(feature = "local-ml", test))]
+use ferss_core::{LocalMlConfig, model_dir_for};
 use ferss_web::{
     AuthConfig, AuthMode, IpCidr, ParseIpCidrError, ParsePasswordHashError, ParseProxySecretError,
     ParseProxyUserHeaderError, PasswordHash, ProxyAuthConfig, ProxySecret, WebConfig,
@@ -33,6 +38,8 @@ pub struct AppConfig {
     pub retention: RetentionFileConfig,
     /// Session watermark settings for "New since last visit".
     pub session: SessionFileConfig,
+    /// Automatic entry triage rules and optional local ML classifier settings.
+    pub triage: TriageFileConfig,
 }
 
 /// `[server]` section of `config.toml`.
@@ -155,6 +162,55 @@ impl Default for SessionFileConfig {
     }
 }
 
+/// `[triage]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TriageFileConfig {
+    /// Enables optional Tier 1 local ML triage (defaults to `true`).
+    ///
+    /// Deterministic Tier 0 rules remain active whenever rules exist.
+    pub enabled: bool,
+    /// Optional embedded Tier 1 local ML semantic classifier configuration.
+    pub local: LocalTriageFileConfig,
+}
+
+impl Default for TriageFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            local: LocalTriageFileConfig::default(),
+        }
+    }
+}
+
+/// `[triage.local]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalTriageFileConfig {
+    /// Enable the embedded Tier 1 local zero-shot NLI classifier (defaults to `false`).
+    pub enabled: bool,
+    /// Preferred compute backend: `"auto"`, `"cpu"`, or `"gpu"` (defaults to `"auto"`).
+    pub device: LocalDevicePreference,
+    /// Hugging Face model repository identifier (`<org>/<name>`).
+    pub model: ModelId,
+    /// Idle seconds before unloading cached model weights (`0` disables unloading; defaults to `300`).
+    pub idle_unload_seconds: u64,
+}
+
+impl Default for LocalTriageFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device: LocalDevicePreference::Auto,
+            // DEFAULT_LOCAL_MODEL_ID is a compile-time valid `<org>/<name>` constant.
+            model: ModelId::parse(DEFAULT_LOCAL_MODEL_ID).unwrap_or_else(|err| {
+                panic!("DEFAULT_LOCAL_MODEL_ID constant must be a valid ModelId: {err}")
+            }),
+            idle_unload_seconds: 300,
+        }
+    }
+}
+
 /// CLI flags overriding environment variables and `config.toml`.
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
@@ -260,6 +316,27 @@ impl ResolvedConfig {
             session_gap: Duration::from_mins(self.app.session.new_since_gap_minutes),
             page_size: defaults.page_size,
             auth: self.auth_mode.clone(),
+        }
+    }
+
+    /// Returns the directory containing downloaded local ML models (`<data_dir>/models`).
+    #[must_use]
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    /// Converts `[triage.local]` settings into a [`LocalMlConfig`].
+    #[cfg(any(feature = "local-ml", test))]
+    #[must_use]
+    pub fn local_ml_config(&self) -> LocalMlConfig {
+        let local = &self.app.triage.local;
+        let idle_unload =
+            (local.idle_unload_seconds > 0).then(|| Duration::from_secs(local.idle_unload_seconds));
+        LocalMlConfig {
+            model: local.model.clone(),
+            model_dir: model_dir_for(&self.data_dir, &local.model),
+            device: local.device,
+            idle_unload,
         }
     }
 
@@ -1220,5 +1297,121 @@ trusted_proxies = ["10.0.0.2", "10.0.1.0/24", "fd00::/8"]
             msg.push_str(&src.to_string());
         }
         assert!(!msg.contains("do-not-echo"));
+    }
+
+    #[test]
+    fn triage_config_defaults_and_parsing() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let defaults = XdgPaths {
+            config_file: tmp.path().join("absent.toml"),
+            data_dir: tmp.path().join("data"),
+        };
+
+        let Ok(base) = load_config(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &defaults,
+        ) else {
+            panic!("default triage config should load");
+        };
+        assert!(base.app.triage.enabled);
+        assert!(!base.app.triage.local.enabled);
+        assert_eq!(base.app.triage.local.device, LocalDevicePreference::Auto);
+        assert_eq!(base.app.triage.local.model.as_str(), DEFAULT_LOCAL_MODEL_ID);
+        assert_eq!(base.app.triage.local.idle_unload_seconds, 300);
+        assert_eq!(base.models_dir(), tmp.path().join("data").join("models"));
+        let ml_cfg = base.local_ml_config();
+        assert_eq!(ml_cfg.idle_unload, Some(Duration::from_secs(300)));
+        assert_eq!(
+            ml_cfg.model_dir,
+            tmp.path()
+                .join("data")
+                .join("models")
+                .join("MoritzLaurer--ModernBERT-base-zeroshot-v2.0")
+        );
+
+        let custom_toml = tmp.path().join("triage.toml");
+        if let Err(err) = std::fs::write(
+            &custom_toml,
+            r#"
+[triage]
+enabled = true
+
+[triage.local]
+enabled = true
+device = "cpu"
+model = "example-org/custom-nli"
+idle_unload_seconds = 0
+"#,
+        ) {
+            panic!("write triage.toml failed: {err}");
+        }
+        let custom_defaults = XdgPaths {
+            config_file: custom_toml,
+            data_dir: tmp.path().join("data"),
+        };
+        let Ok(custom) = load_config(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &custom_defaults,
+        ) else {
+            panic!("custom triage config should load");
+        };
+        assert!(custom.app.triage.enabled);
+        assert!(custom.app.triage.local.enabled);
+        assert_eq!(custom.app.triage.local.device, LocalDevicePreference::Cpu);
+        assert_eq!(
+            custom.app.triage.local.model.as_str(),
+            "example-org/custom-nli"
+        );
+        assert_eq!(custom.local_ml_config().idle_unload, None);
+    }
+
+    #[test]
+    fn triage_config_rejects_invalid_model_and_device() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir should create");
+        };
+        let bad_model_toml = tmp.path().join("bad-model.toml");
+        if let Err(err) = std::fs::write(
+            &bad_model_toml,
+            "[triage.local]\nenabled = true\nmodel = \"../escape\"\n",
+        ) {
+            panic!("write bad-model.toml failed: {err}");
+        }
+        let bad_model_defaults = XdgPaths {
+            config_file: bad_model_toml,
+            data_dir: tmp.path().join("data"),
+        };
+        assert!(matches!(
+            load_config(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &bad_model_defaults
+            ),
+            Err(LoadConfigError::ParseToml { .. })
+        ));
+
+        let bad_device_toml = tmp.path().join("bad-device.toml");
+        if let Err(err) = std::fs::write(
+            &bad_device_toml,
+            "[triage.local]\nenabled = true\ndevice = \"tpu\"\n",
+        ) {
+            panic!("write bad-device.toml failed: {err}");
+        }
+        let bad_device_defaults = XdgPaths {
+            config_file: bad_device_toml,
+            data_dir: tmp.path().join("data"),
+        };
+        assert!(matches!(
+            load_config(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &bad_device_defaults
+            ),
+            Err(LoadConfigError::ParseToml { .. })
+        ));
     }
 }

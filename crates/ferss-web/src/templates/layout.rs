@@ -21,6 +21,10 @@ pub enum ActiveNav {
     Overview,
     /// All Items stream (`/stream/all`).
     AllItems,
+    /// Filtered audit stream of muted entries (`/stream/filtered`).
+    Filtered,
+    /// Triage rules management page (`/filters`).
+    Filters,
     /// Specific folder stream (`/stream/folder/{id}`).
     Folder(FolderId),
     /// Specific feed stream (`/stream/feed/{id}`).
@@ -325,31 +329,7 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
     html! {
         aside #sidebar.sidebar aria-label="Feed navigation" {
             nav.sidebar-nav {
-                ul.sidebar-primary {
-                    li {
-                        a.sidebar-link.is-active[active == ActiveNav::Overview] href="/" {
-                            span.sidebar-icon aria-hidden="true" { "⌂" }
-                            span.sidebar-label { "Home" }
-                            @if summary.total_new > 0 {
-                                span #sidebar-total-new.sidebar-new-badge title="New since last visit" {
-                                    "+" (summary.total_new)
-                                }
-                            }
-                        }
-                    }
-                    li {
-                        a.sidebar-link.is-active[active == ActiveNav::AllItems] href="/stream/all" {
-                            span.sidebar-icon aria-hidden="true" { "▤" }
-                            span.sidebar-label { "All Items" }
-                            span #sidebar-total-unread.sidebar-count.is-zero[summary.total_unread == 0]
-                                data-mark-read-scope="all"
-                                title="Click to mark all items as read"
-                            {
-                                (summary.total_unread)
-                            }
-                        }
-                    }
-                }
+                (sidebar_primary(summary, active))
 
                 div.sidebar-controls {
                     button #btn-sidebar-unread-only.sidebar-mini-btn
@@ -410,6 +390,53 @@ fn sidebar(summary: &SidebarSummary, active: ActiveNav) -> Html {
             }
         }
         div #sidebar-backdrop.sidebar-backdrop hidden {}
+    }
+}
+
+fn sidebar_primary(summary: &SidebarSummary, active: ActiveNav) -> Html {
+    html! {
+        ul.sidebar-primary {
+            li {
+                a.sidebar-link.is-active[active == ActiveNav::Overview] href="/" {
+                    span.sidebar-icon aria-hidden="true" { "⌂" }
+                    span.sidebar-label { "Home" }
+                    @if summary.total_new > 0 {
+                        span #sidebar-total-new.sidebar-new-badge title="New since last visit" {
+                            "+" (summary.total_new)
+                        }
+                    }
+                }
+            }
+            li {
+                a.sidebar-link.is-active[active == ActiveNav::AllItems] href="/stream/all" {
+                    span.sidebar-icon aria-hidden="true" { "▤" }
+                    span.sidebar-label { "All Items" }
+                    span #sidebar-total-unread.sidebar-count.is-zero[summary.total_unread == 0]
+                        data-mark-read-scope="all"
+                        title="Click to mark all items as read"
+                    {
+                        (summary.total_unread)
+                    }
+                }
+            }
+            li {
+                a.sidebar-link.is-active[active == ActiveNav::Filtered] href="/stream/filtered" {
+                    span.sidebar-icon aria-hidden="true" { "⊘" }
+                    span.sidebar-label { "Filtered" }
+                    span #sidebar-total-filtered.sidebar-count.is-zero[summary.total_filtered == 0]
+                        title="Muted entries in Filtered audit stream"
+                    {
+                        (summary.total_filtered)
+                    }
+                }
+            }
+            li {
+                a.sidebar-link.is-active[active == ActiveNav::Filters] href="/filters" {
+                    span.sidebar-icon aria-hidden="true" { "⚡" }
+                    span.sidebar-label { "Filters" }
+                }
+            }
+        }
     }
 }
 
@@ -630,6 +657,10 @@ fn settings_modal(preferences: UiPreferences) -> Html {
                         }
 
                         div #settings-error.form-error hidden role="alert" {}
+
+                        p.settings-link-row {
+                            a.muted-link href="/filters" { "Manage filter rules →" }
+                        }
 
                         div.modal-footer {
                             button.btn type="button" data-close-modal { "Cancel" }
