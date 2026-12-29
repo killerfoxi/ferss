@@ -25,6 +25,7 @@
 - OPML import & export
 - Multi-user accounts / social sharing
 - Offline image/media caching on disk
+- Mutual TLS (`mTLS`) client-certificate verification between reverse proxies and `ferss` (see Section 8)
 - Optional entry triage & relevance filtering (deterministic rules + pluggable Jev-compatible local/hosted or Gemini Decision 2 backends; see Section 8)
 
 ---
@@ -348,6 +349,7 @@ new_since_gap_minutes = 30
   - **Tauri Android / WebView shell** hosting the local `axum` server on loopback (fastest path, reuses 100% of `ferss-web`).
   - **`frust` (`frust-rs/frust`)** pure-Rust declarative GPU UI calling `ferss-core` directly in-process with zero FFI bridge (recommended to validate via a quick spike for `aarch64-linux-android` cross-compilation of `turso`/`tantivy`/`rustls` and sanitized-HTML article rendering with text selection).
   - **Thin Kotlin / Jetpack Compose UI** calling `ferss-core` via UniFFI (native Android `WorkManager` / Share intent plus Android `WebView` for article bodies).
+- **Reverse-Proxy mTLS (Follow-Up):** Optional `rustls` mutual TLS client-certificate verification against a private CA between Caddy and `ferss`, providing cryptographic peer authentication on shared or untrusted networks where TCP IP allowlists or static shared-secret headers are not sufficient.
 
 ### Entry Triage & Relevance Filtering (v1.1 / v2)
 - **Opt-in, zero-cost when disabled:** A pluggable `EntryClassifier` trait in `ferss-core`, off by default so the single-binary local-first core stays lean and offline-capable.
