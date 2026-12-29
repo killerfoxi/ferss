@@ -2,9 +2,9 @@
 
 {
   packages = [
+    pkgs.cargo-edit
     pkgs.cargo-zigbuild
     pkgs.cmake
-    pkgs.git
     pkgs.pkg-config
     pkgs.zig
   ];
