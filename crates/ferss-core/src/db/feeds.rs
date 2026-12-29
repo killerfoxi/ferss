@@ -289,7 +289,7 @@ impl Store {
             (
                 custom_title_val,
                 folder_id_val,
-                i64::from(update.fetch_full_text),
+                update.full_text_mode.as_sql_int(),
                 now.as_millis(),
                 feed_id_str.as_str(),
             ),
@@ -313,7 +313,7 @@ impl Store {
             feed_url: feed.feed_url.clone(),
             custom_title: update.custom_title,
             folder_id: update.folder_id,
-            fetch_full_text: update.fetch_full_text,
+            full_text_mode: update.full_text_mode,
         };
         append_sync_event(
             &tx,
@@ -644,7 +644,7 @@ async fn insert_or_reactivate_feed(
     let folder_id_val = new_feed
         .folder_id
         .map_or(Value::Null, |id| Value::Text(id.to_string()));
-    let fetch_full_text_val = i64::from(new_feed.fetch_full_text);
+    let fetch_full_text_val = new_feed.full_text_mode.as_sql_int();
 
     match existing_state {
         Some((_, None)) => Err(SubscribeFeedError::AlreadySubscribed {

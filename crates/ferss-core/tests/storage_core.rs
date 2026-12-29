@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use ferss_core::{
     ArticleUrl, EntryIdentity, EntryUid, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FolderId,
-    FolderName, NewEntry, NewFeed, PollSuccess, ReadFilter, ReadingFont, RetentionPolicy,
-    SanitizedHtml, SearchQuery, SortOrder, Store, StreamQuery, StreamScope, StreamViewMode,
-    SyncEntityType, SyncOp, UiPreferences, UnixMillis,
+    FolderName, FullTextMode, NewEntry, NewFeed, PollSuccess, ReadFilter, ReadingFont,
+    RetentionPolicy, SanitizedHtml, SearchQuery, SortOrder, Store, StreamQuery, StreamScope,
+    StreamViewMode, SyncEntityType, SyncOp, UiPreferences, UnixMillis,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -83,7 +83,7 @@ async fn subscribe(
                 site_url: None,
                 title: FeedTitle::parse(title)?,
                 folder_id,
-                fetch_full_text: false,
+                full_text_mode: FullTextMode::Manual,
             },
             now,
         )
@@ -301,14 +301,14 @@ async fn feed_lifecycle_redirect_polling_and_resubscribe() -> TestResult {
             FeedUpdate {
                 custom_title: Some(FeedTitle::parse("My Blog")?),
                 folder_id: Some(folder.id),
-                fetch_full_text: true,
+                full_text_mode: FullTextMode::OnPoll,
             },
             UnixMillis::from_millis(2_000),
         )
         .await?;
     assert_eq!(updated.display_title(), "My Blog");
     assert_eq!(updated.folder_id, Some(folder.id));
-    assert!(updated.fetch_full_text);
+    assert_eq!(updated.full_text_mode, FullTextMode::OnPoll);
 
     store
         .update_feed_url_on_redirect(feed.id, &redirected, UnixMillis::from_millis(3_000))
@@ -1545,5 +1545,72 @@ async fn reader_service_reapply_triage_rules_updates_existing_entries() -> TestR
     let e1_after = store.entry(ids[0]).await?.ok_or("e1 missing")?;
     assert_eq!(e1_after.filter_state, FilterState::Normal);
     assert!(e1_after.read_state.is_read());
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_text_mode_round_trips_and_propagates_to_stream_entries() -> TestResult {
+    let store = Store::open_in_memory().await?;
+    let t0 = UnixMillis::from_millis(1_000);
+    let (url, feed) =
+        subscribe(&store, "https://modes.example/feed.xml", "Modes", None, t0).await?;
+    assert_eq!(feed.full_text_mode, FullTextMode::Manual);
+
+    let uid = EntryUid::derive(&url, EntryIdentity::Guid("mode-prop-1"));
+    let inserted = store
+        .ingest_entries(&[NewEntry {
+            entry_uid: uid,
+            feed_id: feed.id,
+            guid: Some("mode-prop-1".to_owned()),
+            url: Some(ArticleUrl::parse("https://modes.example/posts/1")?),
+            title: "Mode propagation".to_owned(),
+            author: None,
+            summary_html: None,
+            content_html: None,
+            full_text_html: None,
+            plain_text: "hello".to_owned(),
+            published_at: t0,
+            fetched_at: t0,
+        }])
+        .await?;
+    let entry_id = inserted[0];
+
+    for (step, mode) in [
+        (1, FullTextMode::Manual),
+        (2, FullTextMode::OnPoll),
+        (3, FullTextMode::OnExpand),
+    ] {
+        let updated = store
+            .update_feed(
+                feed.id,
+                FeedUpdate {
+                    custom_title: None,
+                    folder_id: None,
+                    full_text_mode: mode,
+                },
+                UnixMillis::from_millis(1_000 + step * 100),
+            )
+            .await?;
+        assert_eq!(updated.full_text_mode, mode);
+
+        let reloaded = store.feed(feed.id).await?.ok_or("updated feed missing")?;
+        assert_eq!(reloaded.full_text_mode, mode);
+
+        let entry = store.entry(entry_id).await?.ok_or("entry missing")?;
+        assert_eq!(entry.full_text_mode, mode);
+
+        let stream_entries = store
+            .query_stream(StreamQuery {
+                scope: StreamScope::Feed(feed.id),
+                read_filter: ReadFilter::All,
+                sort: SortOrder::NewestFirst,
+                limit: 10,
+                offset: 0,
+            })
+            .await?;
+        assert_eq!(stream_entries.len(), 1);
+        assert_eq!(stream_entries[0].full_text_mode, mode);
+    }
+
     Ok(())
 }

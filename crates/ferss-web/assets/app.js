@@ -31,6 +31,7 @@
   /* Ephemeral per-entry state for Full Text toggle & in-flight deduplication */
   const entryBodyCache = new WeakMap();
   const fullTextInFlight = new WeakSet();
+  const autoFullTextAttempted = new WeakSet();
   const scopesMarkingRead = new Set();
 
   /* Batched scroll-to-mark-read state */
@@ -647,7 +648,7 @@
 
         const customTitleRaw = qs("#subscribe-custom-title")?.value.trim() || null;
         const folderId = qs("#subscribe-folder")?.value || null;
-        const fetchFullText = Boolean(qs("#subscribe-full-text")?.checked);
+        const fullTextMode = qs("#subscribe-full-text-mode")?.value || "manual";
         const btn = qs("#btn-confirm-subscribe");
         if (btn) {
           btn.disabled = true;
@@ -661,7 +662,7 @@
               url: input.value,
               custom_title: selected.length === 1 ? customTitleRaw : null,
               folder_id: folderId,
-              fetch_full_text: fetchFullText,
+              full_text_mode: fullTextMode,
             };
             const res = await api("/api/feeds", { method: "POST", body: payload });
             lastRedirect = res.redirect_url || lastRedirect;
@@ -746,14 +747,14 @@
         const id = feedSettingsForm.dataset.feedId;
         const customTitle = qs("#feed-custom-title")?.value.trim() || null;
         const folderId = qs("#feed-folder-select")?.value || null;
-        const fetchFullText = Boolean(qs("#feed-full-text")?.checked);
+        const fullTextMode = qs("#feed-full-text-mode")?.value || "manual";
         try {
           await api(`/api/feeds/${encodeURIComponent(id)}`, {
             method: "PATCH",
             body: {
               custom_title: customTitle,
               folder_id: folderId,
-              fetch_full_text: fetchFullText,
+              full_text_mode: fullTextMode,
             },
           });
           window.location.reload();
@@ -998,7 +999,18 @@
     }
   }
 
-  async function fetchEntryFullText(article, triggerBtn = null) {
+  function maybeAutoFetchFullText(article) {
+    if (!article) return;
+    if (article.dataset.autoFullText !== "true") return;
+    if (article.dataset.hasFullText === "true") return;
+    if (!article.dataset.url) return;
+    if (fullTextInFlight.has(article)) return;
+    if (autoFullTextAttempted.has(article)) return;
+    autoFullTextAttempted.add(article);
+    fetchEntryFullText(article, null, { silent: true });
+  }
+
+  async function fetchEntryFullText(article, triggerBtn = null, { silent = false } = {}) {
     const entryId = article?.dataset.entryId;
     if (!entryId) return;
     if (fullTextInFlight.has(article)) return;
@@ -1018,19 +1030,25 @@
         nextMode,
         nextMode === "full" ? cached.fullTextHtml : cached.originalHtml
       );
-      toast(nextMode === "full" ? "Showing full article" : "Showing original feed content", {
-        duration: 2000,
-      });
+      if (!silent) {
+        toast(nextMode === "full" ? "Showing full article" : "Showing original feed content", {
+          duration: 2000,
+        });
+      }
       return;
     }
 
     if (article.dataset.hasFullText === "true" && !cached) {
-      toast("Full article is already loaded for this entry", { duration: 2500 });
+      if (!silent) {
+        toast("Full article is already loaded for this entry", { duration: 2500 });
+      }
       return;
     }
 
     if (!article.dataset.url) {
-      toast("This entry has no URL to extract", { type: "error" });
+      if (!silent) {
+        toast("This entry has no URL to extract", { type: "error" });
+      }
       return;
     }
 
@@ -1055,10 +1073,14 @@
       });
       article.dataset.hasFullText = "true";
       applyFullTextMode(article, btn, bodyEl, "full", res.full_text_html);
-      toast("Full article extracted (press f to toggle original)", { duration: 3000 });
+      if (!silent) {
+        toast("Full article extracted (press f to toggle original)", { duration: 3000 });
+      }
     } catch (err) {
       if (btn) btn.textContent = prevBtnText;
-      toast(`Full-text failed: ${err.message}`, { type: "error" });
+      if (!silent) {
+        toast(`Full-text failed: ${err.message}`, { type: "error" });
+      }
     } finally {
       fullTextInFlight.delete(article);
       if (btn) btn.disabled = false;
@@ -1253,6 +1275,9 @@
     article.classList.toggle("is-expanded", expanded);
     article.classList.toggle("is-collapsed", !expanded);
     expandable.hidden = !expanded;
+    if (expanded) {
+      maybeAutoFetchFullText(article);
+    }
   }
 
   function collapseOtherEntries(entries, exceptArticle) {
@@ -1264,9 +1289,13 @@
   }
 
   function setActiveEntry(target, entries = getEntries()) {
+    const wasActive = Boolean(target && target.classList.contains("is-active"));
     for (const el of entries) {
       if (el === target) el.classList.add("is-active");
       else el.classList.remove("is-active");
+    }
+    if (target && !wasActive && getStreamView() === "expanded") {
+      maybeAutoFetchFullText(target);
     }
   }
 
@@ -1458,6 +1487,13 @@
   function initScrollTracking() {
     const pane = getReadingPane();
     if (!pane || !getStreamContainer()) return;
+
+    if (getStreamView() === "expanded") {
+      const initialActive = getActiveEntry();
+      if (initialActive) {
+        maybeAutoFetchFullText(initialActive);
+      }
+    }
 
     pane.addEventListener(
       "scroll",

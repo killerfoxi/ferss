@@ -14,7 +14,7 @@ Paste any website URL into `ferss` to subscribe. It discovers RSS 2.0, Atom 1.0,
 
 The interface keeps dense feed reading predictable. A Home Overview shows unread counts, entries fetched since your last visit, and feed fetch health. A collapsible sidebar organizes feeds into folders with unread badges, while stream views switch between Expanded cards and compact List rows with newest/oldest sorting, unread/all filters, and light or dark themes.
 
-All feed HTML passes through strict sanitization that strips scripts, forms, event handlers, unsafe URL schemes, and tracking pixels. Images load directly with `no-referrer` and lazy loading. You can run on-demand Readability-style full-article extraction for any entry, or turn on automatic extraction per feed.
+All feed HTML passes through strict sanitization that strips scripts, forms, event handlers, unsafe URL schemes, and tracking pixels. Images load directly with `no-referrer` and lazy loading. You can run on-demand Readability-style full-article extraction for any entry, or configure each feed to stay manual, extract automatically when you expand an entry, or extract in the background on poll.
 
 Built-in entry triage rules let you automatically highlight important posts or mute noise globally or per feed. Deterministic keyword, regex, and author rules run on every build with zero ML dependencies. Muted entries are auto-marked read and remain auditable in the **Filtered** stream (`/stream/filtered`) with one-click unmute. Manage rules, inspect engine status, and reapply rules to recent entries at `/filters`.
 
@@ -55,7 +55,7 @@ The `ferss` binary provides six subcommands. The `serve`, `add`, `refresh`, `sea
 ferss serve [--bind <IP>] [--port <PORT>] [--data-dir <PATH>] [--config <PATH>]
 
 # Discover and subscribe to a feed from a website or direct feed URL
-ferss add <URL> [--folder <NAME>] [--full-text] [--pick <INDEX>] [--data-dir <PATH>] [--config <PATH>]
+ferss add <URL> [--folder <NAME>] [--full-text-mode <manual|on_expand|on_poll> | --full-text] [--pick <INDEX>] [--data-dir <PATH>] [--config <PATH>]
 
 # Refresh one feed (by feed ID or URL), or refresh all feeds when omitted
 ferss refresh [TARGET] [--data-dir <PATH>] [--config <PATH>]
@@ -71,7 +71,7 @@ ferss models list [--data-dir <PATH>] [--config <PATH>]
 ferss hash-password
 ```
 
-In `ferss add`, use `--full-text` to extract full article bodies on future polls, and use `--pick <INDEX>` (1-based) to select a candidate when a URL yields multiple feeds. In `ferss search`, `--limit` defaults to `20`. In `ferss models pull`, omitting `MODEL` downloads the model configured in `[triage.local]`.
+In `ferss add`, use `--full-text-mode` to choose `manual`, `on_expand`, or `on_poll` (or pass `--full-text` as shorthand for `on_poll`), and use `--pick <INDEX>` (1-based) to select a candidate when a URL yields multiple feeds. In `ferss search`, `--limit` defaults to `20`. In `ferss models pull`, omitting `MODEL` downloads the model configured in `[triage.local]`.
 
 ## Configuration and Remote Access
 

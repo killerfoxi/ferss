@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{Result, WrapErr};
+use ferss_core::FullTextMode;
 use tracing_subscriber::EnvFilter;
 
 use config::{CliOverrides, EnvOverrides, ResolvedConfig, default_xdg_paths, load_config};
@@ -43,7 +44,10 @@ enum Command {
         /// Optional folder name (reused if it exists, otherwise created).
         #[arg(long)]
         folder: Option<String>,
-        /// Auto-extract full article text on future polls.
+        /// Full-text Readability extraction mode (`manual`, `on_expand`, or `on_poll`).
+        #[arg(long, value_name = "MODE", conflicts_with = "full_text")]
+        full_text_mode: Option<FullTextMode>,
+        /// Shorthand for `--full-text-mode on_poll` (auto-extract full article text on future polls).
         #[arg(long)]
         full_text: bool,
         /// 1-based candidate index when multiple feeds are discovered.
@@ -149,15 +153,21 @@ async fn main() -> Result<()> {
         Command::Add {
             url,
             folder,
+            full_text_mode,
             full_text,
             pick,
             paths,
         } => {
+            let mode = full_text_mode.unwrap_or(if full_text {
+                FullTextMode::OnPoll
+            } else {
+                FullTextMode::Manual
+            });
             commands::add(
                 load_for_cli(None, None, paths)?,
                 &url,
                 folder.as_deref(),
-                full_text,
+                mode,
                 pick,
             )
             .await

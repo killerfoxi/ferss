@@ -17,7 +17,8 @@ use crate::db::{
 use crate::discovery::{DiscoverFeedsError, DiscoveredFeed, discover_feeds};
 use crate::domain::{
     ClassifierStatus, EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FilterState, FolderId,
-    NewFeed, PollSuccess, PruneStats, ReapplyTriageStats, RetentionPolicy, StreamEntry, UnixMillis,
+    FullTextMode, NewFeed, PollSuccess, PruneStats, ReapplyTriageStats, RetentionPolicy,
+    StreamEntry, UnixMillis,
 };
 use crate::fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedHttpClient, FeedHttpClientConfig, FetchPageError,
@@ -258,7 +259,7 @@ impl ReaderService {
         url: FeedUrl,
         custom_title: Option<FeedTitle>,
         folder_id: Option<FolderId>,
-        fetch_full_text: bool,
+        full_text_mode: FullTextMode,
     ) -> Result<SubscribeOutcome, SubscribeError> {
         let title =
             FeedTitle::from_optional_or_url(custom_title.as_ref().map(FeedTitle::as_str), &url);
@@ -270,7 +271,7 @@ impl ReaderService {
                     site_url: None,
                     title,
                     folder_id,
-                    fetch_full_text,
+                    full_text_mode,
                 },
                 UnixMillis::now(),
             )
@@ -283,7 +284,7 @@ impl ReaderService {
                     FeedUpdate {
                         custom_title: Some(override_title),
                         folder_id,
-                        fetch_full_text,
+                        full_text_mode,
                     },
                     UnixMillis::now(),
                 )
@@ -440,7 +441,7 @@ impl ReaderService {
         let entries_added = inserted_ids.len();
 
         let mut full_text_extracted = 0usize;
-        if feed.fetch_full_text {
+        if feed.full_text_mode.fetches_on_poll() {
             for entry_id in inserted_ids {
                 // Best-effort auto-extraction: individual article errors must not fail the feed poll.
                 if self.fetch_entry_full_text(entry_id).await.is_ok() {

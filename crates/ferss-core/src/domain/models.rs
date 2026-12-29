@@ -45,8 +45,8 @@ pub struct Feed {
     pub etag: Option<String>,
     /// Last HTTP `Last-Modified` header for conditional GET.
     pub last_modified: Option<String>,
-    /// Whether newly fetched entries automatically run Readability extraction.
-    pub fetch_full_text: bool,
+    /// Full-article Readability extraction mode for entries in this feed.
+    pub full_text_mode: FullTextMode,
     /// Optional per-feed polling interval override in seconds.
     pub poll_interval_secs: Option<u64>,
     /// Scheduled timestamp of the next background poll.
@@ -86,8 +86,123 @@ pub struct NewFeed {
     pub title: FeedTitle,
     /// Optional initial folder assignment.
     pub folder_id: Option<FolderId>,
-    /// Whether to auto-extract full article text on ingest.
-    pub fetch_full_text: bool,
+    /// Full-article Readability extraction mode for entries in this feed.
+    pub full_text_mode: FullTextMode,
+}
+
+/// Per-feed full-article Readability extraction mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullTextMode {
+    /// Extract full text only when requested manually (`f` or button click).
+    #[default]
+    Manual,
+    /// Automatically extract full text when an entry is opened/expanded (and manually).
+    OnExpand,
+    /// Automatically extract new entries during background polling and lazily on expand.
+    OnPoll,
+}
+
+/// Error returned when parsing a [`FullTextMode`] string fails.
+#[derive(Debug, Error)]
+#[error("invalid full_text_mode '{value}' (expected manual, on_expand, or on_poll)")]
+pub struct ParseFullTextModeError {
+    /// Unrecognized string value.
+    pub value: String,
+}
+
+impl FullTextMode {
+    /// Returns the canonical wire and UI string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::OnExpand => "on_expand",
+            Self::OnPoll => "on_poll",
+        }
+    }
+
+    /// Encodes the mode as the SQLite integer stored in `feeds.fetch_full_text`.
+    ///
+    /// Preserves legacy boolean values: `0` = `Manual`, `1` = `OnPoll`, `2` = `OnExpand`.
+    #[must_use]
+    pub const fn as_sql_int(self) -> i64 {
+        match self {
+            Self::Manual => 0,
+            Self::OnPoll => 1,
+            Self::OnExpand => 2,
+        }
+    }
+
+    /// Decodes a SQLite integer from `feeds.fetch_full_text`.
+    #[must_use]
+    pub const fn from_sql_int(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Manual),
+            1 => Some(Self::OnPoll),
+            2 => Some(Self::OnExpand),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when new entries should be extracted automatically during polling.
+    #[must_use]
+    pub const fn fetches_on_poll(self) -> bool {
+        matches!(self, Self::OnPoll)
+    }
+
+    /// Returns `true` when unextracted entries should be fetched lazily on expand.
+    #[must_use]
+    pub const fn fetches_on_expand(self) -> bool {
+        matches!(self, Self::OnExpand | Self::OnPoll)
+    }
+}
+
+impl FromStr for FullTextMode {
+    type Err = ParseFullTextModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "manual" | "off" => Ok(Self::Manual),
+            "on_expand" | "expand" => Ok(Self::OnExpand),
+            "on_poll" | "poll" => Ok(Self::OnPoll),
+            _ => Err(ParseFullTextModeError {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+fn deserialize_full_text_mode_compat<'de, D>(deserializer: D) -> Result<FullTextMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct FullTextModeVisitor;
+
+    impl serde::de::Visitor<'_> for FullTextModeVisitor {
+        type Value = FullTextMode;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a full_text_mode string or legacy boolean")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(if value {
+                FullTextMode::OnPoll
+            } else {
+                FullTextMode::Manual
+            })
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            value.parse::<FullTextMode>().map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(FullTextModeVisitor)
 }
 
 /// Editable user settings for an existing feed subscription.
@@ -97,8 +212,8 @@ pub struct FeedUpdate {
     pub custom_title: Option<FeedTitle>,
     /// Optional folder assignment (`None` moves the feed to Uncategorized).
     pub folder_id: Option<FolderId>,
-    /// Whether newly fetched entries automatically run Readability extraction.
-    pub fetch_full_text: bool,
+    /// Full-article Readability extraction mode for entries in this feed.
+    pub full_text_mode: FullTextMode,
 }
 
 /// HTTP caching metadata captured on a successful feed poll (200 or 304).
@@ -214,6 +329,8 @@ pub struct StreamEntry {
     pub relevance_score: Option<ConfidenceScore>,
     /// Optional human-readable explanation of why triage classified this entry.
     pub filter_reason: Option<String>,
+    /// Parent feed's full-text Readability extraction mode.
+    pub full_text_mode: FullTextMode,
     /// Last modification timestamp.
     pub updated_at: UnixMillis,
 }
@@ -656,8 +773,12 @@ pub enum SyncOp {
         custom_title: Option<FeedTitle>,
         /// Assigned folder, if any.
         folder_id: Option<FolderId>,
-        /// Auto Readability extraction toggle.
-        fetch_full_text: bool,
+        /// Full-text Readability extraction mode.
+        #[serde(
+            alias = "fetch_full_text",
+            deserialize_with = "deserialize_full_text_mode_compat"
+        )]
+        full_text_mode: FullTextMode,
     },
     /// User created a folder.
     CreateFolder {
@@ -766,4 +887,98 @@ pub struct SyncEvent {
     pub op: SyncOp,
     /// Timestamp when acknowledged by a sync peer (`None` while unsynced).
     pub synced_at: Option<UnixMillis>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_text_mode_parses_aliases_and_sql_ints() {
+        assert_eq!(
+            "manual".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::Manual)
+        );
+        assert_eq!(
+            "off".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::Manual)
+        );
+        assert_eq!(
+            "on_expand".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::OnExpand)
+        );
+        assert_eq!(
+            "expand".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::OnExpand)
+        );
+        assert_eq!(
+            "on_poll".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::OnPoll)
+        );
+        assert_eq!(
+            "poll".parse::<FullTextMode>().ok(),
+            Some(FullTextMode::OnPoll)
+        );
+        assert!("bogus".parse::<FullTextMode>().is_err());
+
+        for mode in [
+            FullTextMode::Manual,
+            FullTextMode::OnExpand,
+            FullTextMode::OnPoll,
+        ] {
+            assert_eq!(FullTextMode::from_sql_int(mode.as_sql_int()), Some(mode));
+        }
+        assert_eq!(FullTextMode::Manual.as_sql_int(), 0);
+        assert_eq!(FullTextMode::OnPoll.as_sql_int(), 1);
+        assert_eq!(FullTextMode::OnExpand.as_sql_int(), 2);
+        assert_eq!(FullTextMode::from_sql_int(99), None);
+
+        assert!(!FullTextMode::Manual.fetches_on_poll());
+        assert!(!FullTextMode::Manual.fetches_on_expand());
+        assert!(!FullTextMode::OnExpand.fetches_on_poll());
+        assert!(FullTextMode::OnExpand.fetches_on_expand());
+        assert!(FullTextMode::OnPoll.fetches_on_poll());
+        assert!(FullTextMode::OnPoll.fetches_on_expand());
+    }
+
+    #[test]
+    fn sync_op_update_feed_deserializes_legacy_bool_and_mode_string()
+    -> Result<(), serde_json::Error> {
+        let legacy_true: SyncOp = serde_json::from_str(
+            r#"{"op":"update_feed","feed_url":"https://example.com/feed.xml","custom_title":null,"folder_id":null,"fetch_full_text":true}"#,
+        )?;
+        assert!(matches!(
+            legacy_true,
+            SyncOp::UpdateFeed {
+                full_text_mode: FullTextMode::OnPoll,
+                ..
+            }
+        ));
+
+        let legacy_false: SyncOp = serde_json::from_str(
+            r#"{"op":"update_feed","feed_url":"https://example.com/feed.xml","custom_title":null,"folder_id":null,"fetch_full_text":false}"#,
+        )?;
+        assert!(matches!(
+            legacy_false,
+            SyncOp::UpdateFeed {
+                full_text_mode: FullTextMode::Manual,
+                ..
+            }
+        ));
+
+        let modern_expand: SyncOp = serde_json::from_str(
+            r#"{"op":"update_feed","feed_url":"https://example.com/feed.xml","custom_title":null,"folder_id":null,"full_text_mode":"on_expand"}"#,
+        )?;
+        assert!(matches!(
+            modern_expand,
+            SyncOp::UpdateFeed {
+                full_text_mode: FullTextMode::OnExpand,
+                ..
+            }
+        ));
+
+        let encoded = serde_json::to_string(&modern_expand)?;
+        assert!(encoded.contains(r#""full_text_mode":"on_expand""#));
+        Ok(())
+    }
 }

@@ -13,9 +13,9 @@ use ferss_core::db::{
 };
 use ferss_core::{
     ConfidenceOutOfRangeError, DiscoverFeedsError, FetchFullTextError, ParseFeedTitleError,
-    ParseFolderNameError, ParseIdError, ParseMatchFieldError, ParseRegexPatternError,
-    ParseRulePatternError, ParseTriageActionError, ParseUrlError, ReapplyTriageError,
-    RefreshAllError, RefreshFeedError, SubscribeError,
+    ParseFolderNameError, ParseFullTextModeError, ParseIdError, ParseMatchFieldError,
+    ParseRegexPatternError, ParseRulePatternError, ParseTriageActionError, ParseUrlError,
+    ReapplyTriageError, RefreshAllError, RefreshFeedError, SubscribeError,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -210,6 +210,12 @@ impl From<ParseFolderNameError> for WebError {
 
 impl From<ParseFeedTitleError> for WebError {
     fn from(err: ParseFeedTitleError) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
+impl From<ParseFullTextModeError> for WebError {
+    fn from(err: ParseFullTextModeError) -> Self {
         Self::bad_request(err.to_string())
     }
 }

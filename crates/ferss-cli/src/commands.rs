@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use color_eyre::eyre::{Result, WrapErr, bail};
 use ferss_core::{
-    FeedHttpClient, FeedHttpClientConfig, FeedId, FeedUrl, FolderName, ModelId, ReadFilter,
-    ReaderService, RefreshOutcome, RefreshStatus, SearchQuery, Store, StreamScope, TriageEngine,
-    UnixMillis, download_hf_model, list_installed_models,
+    FeedHttpClient, FeedHttpClientConfig, FeedId, FeedUrl, FolderName, FullTextMode, ModelId,
+    ReadFilter, ReaderService, RefreshOutcome, RefreshStatus, SearchQuery, Store, StreamScope,
+    TriageEngine, UnixMillis, download_hf_model, list_installed_models,
 };
 use ferss_web::{AuthMode, UserStoreManager, WebState, hash_password};
 use tokio::net::TcpListener;
@@ -158,7 +158,7 @@ pub async fn add(
     resolved: ResolvedConfig,
     url: &str,
     folder: Option<&str>,
-    full_text: bool,
+    full_text_mode: FullTextMode,
     pick: Option<usize>,
 ) -> Result<()> {
     let service = open_service(&resolved).await?;
@@ -225,7 +225,7 @@ pub async fn add(
     };
 
     let outcome = service
-        .subscribe(selected.url, None, folder_id, full_text)
+        .subscribe(selected.url, None, folder_id, full_text_mode)
         .await
         .wrap_err("failed to subscribe to feed")?;
 

@@ -7,7 +7,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use ferss_core::{
     EntryId, EntryIdentity, EntryUid, FeedHttpClient, FeedHttpClientConfig, FeedId, FeedTitle,
-    FeedUrl, NewEntry, NewFeed, PollerConfig, ReaderService, RetentionPolicy, Store, UnixMillis,
+    FeedUrl, FullTextMode, NewEntry, NewFeed, PollerConfig, ReaderService, RetentionPolicy, Store,
+    UnixMillis,
 };
 use ferss_web::{
     AuthConfig, AuthMode, ProxyAuthConfig, UserStoreManager, WebConfig, WebState, hash_password,
@@ -58,7 +59,7 @@ async fn seed_feed_and_entries(store: &Store) -> (FeedId, EntryId, EntryId) {
                 site_url: None,
                 title: feed_title,
                 folder_id: None,
-                fetch_full_text: false,
+                full_text_mode: FullTextMode::Manual,
             },
             now,
         )

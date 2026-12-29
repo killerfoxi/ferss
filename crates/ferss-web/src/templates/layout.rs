@@ -573,9 +573,13 @@ fn subscribe_modal(summary: &SidebarSummary) -> Html {
                             }
                         }
 
-                        label.checkbox-row {
-                            input #subscribe-full-text type="checkbox" name="fetch_full_text";
-                            span { "Auto-extract full article text on poll" }
+                        div.field-row {
+                            label.field-label for="subscribe-full-text-mode" { "Full-text extraction" }
+                            select #subscribe-full-text-mode.select name="full_text_mode" {
+                                option value="manual" { "Manual (press f or click Full text)" }
+                                option value="on_expand" { "Auto-fetch on expand (when opening an entry)" }
+                                option value="on_poll" { "Auto-fetch on poll (background + on expand)" }
+                            }
                         }
 
                         div #subscribe-confirm-error.form-error hidden role="alert" {}

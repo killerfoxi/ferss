@@ -1,8 +1,8 @@
 //! Stream view templates for All Items, Folder, and Feed views (Expanded & List modes).
 
 use ferss_core::{
-    Feed, FilterState, Folder, ReadFilter, SidebarSummary, SortOrder, StreamEntry, StreamScope,
-    StreamViewMode, UnixMillis,
+    Feed, FilterState, Folder, FullTextMode, ReadFilter, SidebarSummary, SortOrder, StreamEntry,
+    StreamScope, StreamViewMode, UnixMillis,
 };
 use maud::{Html, html};
 
@@ -276,12 +276,17 @@ fn render_feed_settings_popover(feed: &Feed, summary: &SidebarSummary) -> Html {
                         }
                     }
 
-                    label.checkbox-row {
-                        input #feed-full-text
-                            type="checkbox"
-                            name="fetch_full_text"
-                            checked[feed.fetch_full_text];
-                        span { "Auto-extract full article text" }
+                    label.field-label for="feed-full-text-mode" { "Full-text extraction" }
+                    select #feed-full-text-mode.select name="full_text_mode" {
+                        option value="manual" selected[feed.full_text_mode == FullTextMode::Manual] {
+                            "Manual (press f or click Full text)"
+                        }
+                        option value="on_expand" selected[feed.full_text_mode == FullTextMode::OnExpand] {
+                            "Auto-fetch on expand (when opening an entry)"
+                        }
+                        option value="on_poll" selected[feed.full_text_mode == FullTextMode::OnPoll] {
+                            "Auto-fetch on poll (background + on expand)"
+                        }
                     }
 
                     p.settings-meta {
@@ -348,6 +353,7 @@ fn render_entry(entry: &StreamEntry, view: StreamViewMode, now: UnixMillis, acti
             data-url=[entry.url.as_ref().map(AsRef::as_ref)]
             data-fetched-at=(entry.fetched_at.as_millis())
             data-has-full-text=(has_full_text)
+            data-auto-full-text=(entry.full_text_mode.fetches_on_expand())
             data-body-mode=(if has_full_text { "full" } else { "feed" })
             data-expanded=(is_expanded)
         {

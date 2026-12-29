@@ -12,12 +12,12 @@ pub use ids::{
     ParseIdError, TriageRuleId,
 };
 pub use models::{
-    ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, NewEntry, NewFeed,
-    ParseReadFilterError, ParseReadingFontError, ParseSortOrderError, ParseStreamViewModeError,
-    ParseSyncEntityTypeError, PollSuccess, PruneStats, PurgeFeedStats, ReadFilter, ReadState,
-    ReadingFont, RetentionPolicy, SearchHit, SessionWatermark, SidebarSummary, SortOrder,
-    StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType, SyncEvent,
-    SyncOp, UiPreferences,
+    ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, FullTextMode,
+    NewEntry, NewFeed, ParseFullTextModeError, ParseReadFilterError, ParseReadingFontError,
+    ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError, PollSuccess,
+    PruneStats, PurgeFeedStats, ReadFilter, ReadState, ReadingFont, RetentionPolicy, SearchHit,
+    SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope,
+    StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences,
 };
 pub use text::{
     EmptySearchQueryError, FeedTitle, FolderName, MAX_USERNAME_LEN, ParseFeedTitleError,

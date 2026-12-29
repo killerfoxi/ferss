@@ -7,12 +7,12 @@ use turso::{Row, Value};
 
 use crate::domain::{
     ArticleUrl, ConfidenceOutOfRangeError, ConfidenceScore, DeviceId, EntryId, EntryUid, EventId,
-    Feed, FeedId, FeedTitle, FeedUrl, FilterState, Folder, FolderId, FolderName, HlcTimestamp,
-    ParseEntryUidError, ParseFeedTitleError, ParseFilterStateError, ParseFolderNameError,
-    ParseHlcError, ParseIdError, ParseRulePatternError, ParseSyncEntityTypeError,
-    ParseTriageActionError, ParseUrlError, ReadState, RulePattern, SanitizedHtml, StreamEntry,
-    SyncEntityType, SyncEvent, SyncOp, TriageAction, TriageMatcher, TriageRule, TriageRuleId,
-    UnixMillis,
+    Feed, FeedId, FeedTitle, FeedUrl, FilterState, Folder, FolderId, FolderName, FullTextMode,
+    HlcTimestamp, ParseEntryUidError, ParseFeedTitleError, ParseFilterStateError,
+    ParseFolderNameError, ParseHlcError, ParseIdError, ParseRulePatternError,
+    ParseSyncEntityTypeError, ParseTriageActionError, ParseUrlError, ReadState, RulePattern,
+    SanitizedHtml, StreamEntry, SyncEntityType, SyncEvent, SyncOp, TriageAction, TriageMatcher,
+    TriageRule, TriageRuleId, UnixMillis,
 };
 
 /// Error returned when a database row contains an unexpected column type or invalid domain value.
@@ -132,6 +132,14 @@ pub enum RowDecodeError {
     /// `triage_rules.matcher_json` failed to deserialize into [`TriageMatcher`].
     #[error("failed to deserialize triage rule matcher")]
     InvalidTriageMatcher(#[source] serde_json::Error),
+    /// `feeds.fetch_full_text` contained an unrecognized integer mode.
+    #[error("column '{column}' contains an invalid full_text_mode integer {value}")]
+    InvalidFullTextMode {
+        /// Logical column name.
+        column: &'static str,
+        /// Unrecognized stored integer.
+        value: i64,
+    },
 }
 
 const fn value_type_name(val: &Value) -> &'static str {
@@ -217,6 +225,16 @@ pub fn unsigned(row: &Row, idx: usize, column: &'static str) -> Result<u64, RowD
 
 pub fn flag(row: &Row, idx: usize, column: &'static str) -> Result<bool, RowDecodeError> {
     Ok(integer(row, idx, column)? != 0)
+}
+
+pub fn full_text_mode(
+    row: &Row,
+    idx: usize,
+    column: &'static str,
+) -> Result<FullTextMode, RowDecodeError> {
+    let raw = integer(row, idx, column)?;
+    FullTextMode::from_sql_int(raw)
+        .ok_or(RowDecodeError::InvalidFullTextMode { column, value: raw })
 }
 
 pub fn millis(row: &Row, idx: usize, column: &'static str) -> Result<UnixMillis, RowDecodeError> {
@@ -358,7 +376,7 @@ pub fn decode_feed(row: &Row) -> Result<Feed, RowDecodeError> {
         folder_id: parse_opt_id::<FolderId>(row, 5, "feeds.folder_id")?,
         etag: opt_text(row, 6, "feeds.etag")?,
         last_modified: opt_text(row, 7, "feeds.last_modified")?,
-        fetch_full_text: flag(row, 8, "feeds.fetch_full_text")?,
+        full_text_mode: full_text_mode(row, 8, "feeds.fetch_full_text")?,
         poll_interval_secs,
         next_poll_at: millis(row, 10, "feeds.next_poll_at")?,
         last_fetched_at: opt_millis(row, 11, "feeds.last_fetched_at")?,
@@ -374,7 +392,7 @@ pub const STREAM_ENTRY_COLUMNS: &str = "e.id, e.entry_uid, e.feed_id, \
      COALESCE(f.custom_title, f.title), e.guid, e.url, e.title, e.author, \
      e.summary_html, e.content_html, e.full_text_html, e.plain_text, \
      e.published_at, e.fetched_at, e.is_read, e.read_at, e.filter_state, \
-     e.relevance_score, e.filter_reason, e.updated_at";
+     e.relevance_score, e.filter_reason, e.updated_at, f.fetch_full_text";
 
 pub fn decode_stream_entry(
     row: &Row,
@@ -426,6 +444,7 @@ pub fn decode_stream_entry(
         relevance_score,
         filter_reason,
         updated_at: millis(row, 19, "entries.updated_at")?,
+        full_text_mode: full_text_mode(row, 20, "feeds.fetch_full_text")?,
     })
 }
 

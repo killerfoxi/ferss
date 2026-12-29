@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferss_core::{
-    ArticleUrl, FeedFormat, FeedHttpClient, FeedHttpClientConfig, FeedTitle, FeedUrl, PollerConfig,
-    ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, SearchQuery, SortOrder, Store,
-    StreamQuery, StreamScope, UnixMillis,
+    ArticleUrl, FeedFormat, FeedHttpClient, FeedHttpClientConfig, FeedTitle, FeedUrl, FullTextMode,
+    PollerConfig, ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, SearchQuery,
+    SortOrder, Store, StreamQuery, StreamScope, UnixMillis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -214,7 +214,7 @@ async fn discovers_direct_rss_atom_and_json_feeds() {
 
     // Subscribe to RSS and confirm metadata sync + sanitization + relative URL resolution.
     let Ok(sub) = service
-        .subscribe(d_rss[0].url.clone(), None, None, false)
+        .subscribe(d_rss[0].url.clone(), None, None, FullTextMode::Manual)
         .await
     else {
         panic!("subscribe failed");
@@ -353,7 +353,7 @@ async fn conditional_get_permanent_redirect_backoff_and_recovery() {
         panic!("valid custom title");
     };
     let Ok(sub) = service
-        .subscribe(old_url, Some(custom_title), None, false)
+        .subscribe(old_url, Some(custom_title), None, FullTextMode::Manual)
         .await
     else {
         panic!("subscribe failed");
@@ -471,7 +471,10 @@ async fn full_text_extraction_caches_and_updates_tantivy_fts() {
     let Ok(feed_url) = FeedUrl::parse(&server.url("/feed.xml")) else {
         panic!("valid URL");
     };
-    let Ok(sub) = service.subscribe(feed_url, None, None, false).await else {
+    let Ok(sub) = service
+        .subscribe(feed_url, None, None, FullTextMode::Manual)
+        .await
+    else {
         panic!("subscribe failed");
     };
 
@@ -537,7 +540,10 @@ async fn body_size_cap_rejects_oversized_response() {
     let Ok(url) = FeedUrl::parse(&server.url("/huge.xml")) else {
         panic!("valid URL");
     };
-    let Ok(sub) = service.subscribe(url, None, None, false).await else {
+    let Ok(sub) = service
+        .subscribe(url, None, None, FullTextMode::Manual)
+        .await
+    else {
         panic!("subscribe should still succeed and record fetch failure");
     };
     match sub.refresh.status {

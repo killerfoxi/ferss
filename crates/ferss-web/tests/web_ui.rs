@@ -700,7 +700,7 @@ async fn assert_crud_and_errors(
     let patched_feed = parse_json(&patched_feed_body);
     assert_eq!(patched_feed["feed"]["custom_title"], "Custom Mock Title");
     assert!(patched_feed["feed"]["folder_id"].is_null());
-    assert_eq!(patched_feed["feed"]["fetch_full_text"], true);
+    assert_eq!(patched_feed["feed"]["full_text_mode"], "on_poll");
     assert!(patched_feed["counts"]["total_unread"].is_u64());
     assert!(patched_feed["counts"]["uncategorized"].is_array());
 
@@ -1545,4 +1545,106 @@ async fn delete_folder_and_feed_return_live_sidebar_counts() {
             .as_array()
             .is_some_and(Vec::is_empty)
     );
+}
+
+#[tokio::test]
+async fn full_text_mode_api_validation_and_stream_data_attribute() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(10).await;
+    let app = router(Arc::clone(&state));
+
+    // Invalid full_text_mode on POST /api/feeds returns 400 JSON.
+    let (status, _, bad_sub_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "full_text_mode": "invalid_mode"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={bad_sub_body}");
+    assert!(parse_json(&bad_sub_body)["error"].is_string());
+
+    // Subscribe explicitly with full_text_mode: "on_expand".
+    let (status, _, feed_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "full_text_mode": "on_expand"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body={feed_body}");
+    let created = parse_json(&feed_body);
+    assert_eq!(created["feed"]["full_text_mode"], "on_expand");
+    let feed_id = created["feed"]["id"].as_str().unwrap_or("").to_owned();
+
+    // Feed stream and All Items stream both mark entries with data-auto-full-text="true".
+    for path in [format!("/stream/feed/{feed_id}"), "/stream/all".to_owned()] {
+        let (status, _, html) = send(app.clone(), Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(r#"data-auto-full-text="true""#),
+            "missing data-auto-full-text=\"true\" in {path}"
+        );
+        assert!(
+            html.contains(r#"option value="on_expand" selected"#) || path == "/stream/all",
+            "feed settings popover should pre-select on_expand on {path}"
+        );
+    }
+
+    // Invalid full_text_mode on PATCH /api/feeds/{id} returns 400 JSON.
+    let (status, _, bad_patch_body) = send(
+        app.clone(),
+        Method::PATCH,
+        &format!("/api/feeds/{feed_id}"),
+        Some(json!({ "full_text_mode": "whenever" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={bad_patch_body}");
+    assert!(parse_json(&bad_patch_body)["error"].is_string());
+
+    // Switch to manual and back to on_expand via PATCH and verify rendered attribute.
+    for (mode, expected_attr) in [
+        ("manual", r#"data-auto-full-text="false""#),
+        ("on_expand", r#"data-auto-full-text="true""#),
+    ] {
+        let (status, _, patch_body) = send(
+            app.clone(),
+            Method::PATCH,
+            &format!("/api/feeds/{feed_id}"),
+            Some(json!({ "full_text_mode": mode })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={patch_body}");
+        assert_eq!(parse_json(&patch_body)["feed"]["full_text_mode"], mode);
+
+        let (status, _, html) = send(
+            app.clone(),
+            Method::GET,
+            &format!("/stream/feed/{feed_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(expected_attr),
+            "missing {expected_attr} for {mode}"
+        );
+    }
 }

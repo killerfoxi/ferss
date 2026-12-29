@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use ferss_core::{
     EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
-    ReaderService, RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope, UiPreferences,
-    UnixMillis,
+    FullTextMode, ReaderService, RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope,
+    UiPreferences, UnixMillis,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -73,9 +73,11 @@ pub struct SubscribeFeedRequest {
     pub custom_title: Option<String>,
     /// Optional folder ID.
     pub folder_id: Option<String>,
-    /// Whether to auto-extract full article text on ingest.
-    #[serde(default)]
-    pub fetch_full_text: bool,
+    /// Optional full-text extraction mode (`"manual"`, `"on_expand"`, or `"on_poll"`).
+    pub full_text_mode: Option<String>,
+    /// Legacy boolean toggle mapped to `on_poll` (`true`) or `manual` (`false`) when
+    /// `full_text_mode` is omitted.
+    pub fetch_full_text: Option<bool>,
 }
 
 /// JSON-serializable summary of a [`RefreshOutcome`].
@@ -166,9 +168,14 @@ pub async fn subscribe_feed(
     let url = FeedUrl::parse_user_input(&body.url)?;
     let custom_title = parse_optional_feed_title(body.custom_title.as_deref())?;
     let folder_id = parse_optional_folder_id(body.folder_id.as_deref())?;
+    let full_text_mode = resolve_full_text_mode(
+        body.full_text_mode.as_deref(),
+        body.fetch_full_text,
+        FullTextMode::Manual,
+    )?;
 
     let outcome = service
-        .subscribe(url, custom_title, folder_id, body.fetch_full_text)
+        .subscribe(url, custom_title, folder_id, full_text_mode)
         .await?;
     let entries_added = match &outcome.refresh.status {
         RefreshStatus::Updated { entries_added, .. } => *entries_added,
@@ -207,7 +214,10 @@ pub struct UpdateFeedRequest {
     /// Optional folder ID (omit to keep, `null` or `""` to uncategorize).
     #[serde(default, deserialize_with = "deserialize_patch_field")]
     pub folder_id: PatchField<String>,
-    /// Optional auto full-text extraction flag (omit to keep).
+    /// Optional full-text extraction mode (`"manual"`, `"on_expand"`, or `"on_poll"`).
+    pub full_text_mode: Option<String>,
+    /// Legacy boolean toggle mapped to `on_poll` (`true`) or `manual` (`false`) when
+    /// `full_text_mode` is omitted.
     pub fetch_full_text: Option<bool>,
 }
 
@@ -246,7 +256,11 @@ pub async fn update_feed(
         PatchField::Clear => None,
         PatchField::Unchanged => existing.folder_id,
     };
-    let fetch_full_text = body.fetch_full_text.unwrap_or(existing.fetch_full_text);
+    let full_text_mode = resolve_full_text_mode(
+        body.full_text_mode.as_deref(),
+        body.fetch_full_text,
+        existing.full_text_mode,
+    )?;
 
     let feed = service
         .store()
@@ -255,13 +269,28 @@ pub async fn update_feed(
             FeedUpdate {
                 custom_title,
                 folder_id,
-                fetch_full_text,
+                full_text_mode,
             },
             UnixMillis::now(),
         )
         .await?;
     let counts = service.store().sidebar_summary().await?;
     Ok(Json(FeedResponse { feed, counts }))
+}
+
+fn resolve_full_text_mode(
+    raw_mode: Option<&str>,
+    legacy_flag: Option<bool>,
+    default: FullTextMode,
+) -> Result<FullTextMode, WebError> {
+    if let Some(raw) = raw_mode {
+        return raw.parse::<FullTextMode>().map_err(WebError::from);
+    }
+    Ok(match legacy_flag {
+        Some(true) => FullTextMode::OnPoll,
+        Some(false) => FullTextMode::Manual,
+        None => default,
+    })
 }
 
 /// Response body for `DELETE /api/feeds/{id}` and `DELETE /api/folders/{id}`.
