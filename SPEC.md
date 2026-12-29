@@ -26,7 +26,7 @@
 - Multi-user accounts / social sharing
 - Offline image/media caching on disk
 - Mutual TLS (`mTLS`) client-certificate verification between reverse proxies and `ferss` (see Section 8)
-- Optional entry triage & relevance filtering (deterministic rules + pluggable Jev-compatible local/hosted or Gemini Decision 2 backends; see Section 8)
+- Optional entry triage & relevance filtering (deterministic rules, optional feature-gated `candle` local encoder ML with CPU/GPU probing, and thin HTTP adapters for Jev / Gemini Decision 2; see Section 8)
 
 ---
 
@@ -352,11 +352,15 @@ new_since_gap_minutes = 30
 - **Reverse-Proxy mTLS (Follow-Up):** Optional `rustls` mutual TLS client-certificate verification against a private CA between Caddy and `ferss`, providing cryptographic peer authentication on shared or untrusted networks where TCP IP allowlists or static shared-secret headers are not sufficient.
 
 ### Entry Triage & Relevance Filtering (v1.1 / v2)
-- **Opt-in, zero-cost when disabled:** A pluggable `EntryClassifier` trait in `ferss-core`, off by default so the single-binary local-first core stays lean and offline-capable.
-- **Tier 0 — Deterministic rules (built-in, offline):** Per-feed and global rules matching keywords, regexes, authors, or Tantivy queries to auto-mark read (`muted`) or badge (`highlighted`) at 0 ms with zero external dependencies.
-- **Tier 1 — Pluggable Decision-Model HTTP backend (`config.toml`):** Single thin `reqwest` adapter supporting:
-  - Any **Jev-compatible `/v1/systemone` endpoint**, working identically against local self-hosted servers (**Kev**, **Decis**, **Curva** backed by open-weight models like **Cloudflare Clef-flash / Clef**, **NVIDIA Nemotron 3.5 Decision**, **Mammoth-1**, **Perplexity Decider**, or CPU-friendly encoders like **Laya** / **GLiNER 2.5-Decide**) or hosted Jev.
-  - **Gemini Decisions API (`Gemini Decision 2`)** configured via API key env var (input-only billing, shared-input batch evaluation of multiple filter criteria per entry).
+- **Opt-in, zero-cost when disabled:** A pluggable `EntryClassifier` trait in `ferss-core`, off by default so the default single-binary build carries zero ML dependencies.
+- **Tier 0 — Deterministic rules (always compiled in, 0 ms, offline):** Per-feed and global rules matching keywords, regexes, authors, or Tantivy queries to mark entries `muted` or `highlighted` with zero external dependencies.
+- **Tier 1 — Embedded local ML (feature-gated pure-Rust `candle`, CPU + runtime GPU probing):**
+  - Optional Cargo features (`local-ml` for CPU — compatible with the static `x86_64-unknown-linux-musl` Alpine build; `local-ml-metal` for macOS Metal; `local-ml-cuda` for NVIDIA CUDA).
+  - Runs compact `.safetensors` bidirectional encoder decision models (e.g., **Laya / ModernBERT** or **DeBERTa-v3 NLI**), stored externally under `<data_dir>/models/` (managed via a future `ferss models pull` helper, never baked into the binary).
+  - Runtime probing via `[triage.local]` `device = "auto" | "cpu" | "gpu"` (`auto` probes compiled CUDA/Metal backends and falls back cleanly to CPU; `gpu` fails fast if no GPU is found) plus `idle_unload_seconds` (e.g., `300`) to release model RAM between background poll cycles on small Proxmox containers.
+- **Tier 2 — Remote HTTP decision backends (zero new deps — direct `reqwest` + `serde_json`, no `rig` / no OpenAI chat layer):**
+  - Any **Jev-compatible `/v1/systemone` endpoint** (local self-hosted **Kev**, **Decis**, **Curva** with open-weight models like **Cloudflare Clef-flash / Clef**, **NVIDIA Nemotron 3.5 Decision**, **Mammoth-1**, **Perplexity Decider**, or hosted Jev).
+  - **Gemini Decisions API (`Gemini Decision 2`)** configured via API key env var (input-only billing, shared-input batch evaluation of multiple criteria per entry).
 - **Non-destructive UX & sync:** Store `filter_state` (`normal` | `muted` | `highlighted`), `relevance_score`, and `filter_reason` on `entries`; auto-mark muted entries read without deleting them, expose a "Filtered" stream view/filter to audit false positives, and run classification once at ingest time (propagating outcomes via `sync_events` so mobile/Android clients don't run local models on-device).
 
 ---
