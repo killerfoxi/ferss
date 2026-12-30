@@ -176,7 +176,41 @@ async fn filters_page_renders_status_and_preselects_feed() {
     assert!(body.contains("Disabled"));
     assert!(body.contains("triage-rule-form"));
     assert!(body.contains("btn-reapply-triage"));
+    assert!(body.contains(r#"id="edit-rule-modal""#));
+    assert!(body.contains(r#"id="edit-rule-form""#));
+    assert!(body.contains(r#"id="global-rules-list""#));
+    assert!(body.contains(r#"id="per-feed-rules-list""#));
     assert_no_duplicate_class_attrs(&body);
+
+    // Seed a rule so we verify edit button and structured data attributes.
+    let (create_status, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/triage/rules",
+            Some(json!({
+                "name": "Rust Posts",
+                "feed_id": feed_id.to_string(),
+                "action": "highlight",
+                "matcher": { "kind": "semantic", "criterion": "Rust programming", "threshold": 0.65 }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED);
+
+    let Ok(with_rule_req) = Request::builder().uri("/filters").body(Body::empty()) else {
+        panic!("request should build");
+    };
+    let (status, _, with_rule_body) = send_req(&app, with_rule_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(with_rule_body.contains("data-edit-rule-id="));
+    assert!(with_rule_body.contains(r#"data-rule-name="Rust Posts""#));
+    assert!(with_rule_body.contains(r#"data-rule-matcher-kind="semantic""#));
+    assert!(with_rule_body.contains(r#"data-rule-pattern="Rust programming""#));
+    assert!(with_rule_body.contains(r#"data-rule-threshold="0.65""#));
+    assert!(with_rule_body.contains(r#"data-rule-action="highlight""#));
+    assert_no_duplicate_class_attrs(&with_rule_body);
 
     let Ok(scoped_req) = Request::builder()
         .uri(format!("/filters?feed={feed_id}"))
@@ -319,7 +353,13 @@ async fn triage_rule_crud_lifecycle() {
         json_req(
             Method::PATCH,
             &format!("/api/triage/rules/{rule_id}"),
-            Some(json!({ "name": "Mute Sponsored", "feed_id": null, "enabled": true })),
+            Some(json!({
+                "name": "Mute Sponsored",
+                "feed_id": null,
+                "action": "highlight",
+                "matcher": { "kind": "semantic", "criterion": "Rust programming, 40c3", "threshold": 0.6 },
+                "enabled": true
+            })),
         ),
     )
     .await;
@@ -327,6 +367,12 @@ async fn triage_rule_crud_lifecycle() {
     let updated = parse_json(&body);
     assert_eq!(updated["rule"]["name"], "Mute Sponsored");
     assert!(updated["rule"]["feed_id"].is_null());
+    assert_eq!(updated["rule"]["action"], "highlight");
+    assert_eq!(updated["rule"]["matcher"]["kind"], "semantic");
+    assert_eq!(
+        updated["rule"]["matcher"]["criterion"],
+        "Rust programming, 40c3"
+    );
     assert_eq!(updated["rule"]["enabled"], true);
 
     // Delete -> 200, then second delete -> 404
@@ -408,7 +454,8 @@ async fn reapply_filtered_stream_badges_and_unmute_flow() {
     let (status, _, all_html) = send_req(&app, all_req).await;
     assert_eq!(status, StatusCode::OK);
     assert!(all_html.contains("Rust compiler deep dive"));
-    assert!(all_html.contains("★ Highlighted"));
+    assert!(all_html.contains("★ "));
+    assert!(all_html.contains("Highlight Rust"));
     assert!(!all_html.contains("Sponsored webinar giveaway"));
     assert_no_duplicate_class_attrs(&all_html);
 
@@ -422,7 +469,8 @@ async fn reapply_filtered_stream_badges_and_unmute_flow() {
     let (status, _, filtered_html) = send_req(&app, filtered_req).await;
     assert_eq!(status, StatusCode::OK);
     assert!(filtered_html.contains("Sponsored webinar giveaway"));
-    assert!(filtered_html.contains("Muted"));
+    assert!(filtered_html.contains("Muted · "));
+    assert!(filtered_html.contains("Mute Sponsored"));
     assert!(filtered_html.contains("data-action=\"unmute\""));
     assert!(filtered_html.contains(&format!("data-unmute-entry-id=\"{promo_id}\"")));
     assert_no_duplicate_class_attrs(&filtered_html);

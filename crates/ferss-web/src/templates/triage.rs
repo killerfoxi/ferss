@@ -65,15 +65,14 @@ pub fn render(page: &TriagePage<'_>) -> Html {
                 section.filters-group {
                     header.filters-group-header {
                         h2.filters-section-title { "Global Rules" }
-                        span.header-count { (global_rules.len()) }
+                        span #global-rules-count.header-count { (global_rules.len()) }
                     }
-                    @if global_rules.is_empty() {
-                        p.filters-empty { "No global rules yet. Add a rule above to apply it across all feeds." }
-                    } @else {
-                        div.rules-list {
-                            @for rule in global_rules {
-                                (render_rule_row(rule, None))
-                            }
+                    p #global-rules-empty.filters-empty hidden[!global_rules.is_empty()] {
+                        "No global rules yet. Add a rule above to apply it across all feeds."
+                    }
+                    div #global-rules-list.rules-list hidden[global_rules.is_empty()] {
+                        @for rule in global_rules {
+                            (render_rule_row(rule, None))
                         }
                     }
                 }
@@ -81,23 +80,23 @@ pub fn render(page: &TriagePage<'_>) -> Html {
                 section.filters-group {
                     header.filters-group-header {
                         h2.filters-section-title { "Per-Feed Rules" }
-                        span.header-count { (per_feed_rules.len()) }
+                        span #per-feed-rules-count.header-count { (per_feed_rules.len()) }
                     }
-                    @if per_feed_rules.is_empty() {
-                        p.filters-empty { "No per-feed rules yet. Select a specific feed in Scope to target one subscription." }
-                    } @else {
-                        div.rules-list {
-                            @for rule in per_feed_rules {
-                                (render_rule_row(
-                                    rule,
-                                    rule.feed_id.map(|id| feed_titles.get(&id).copied().unwrap_or("Unknown feed")),
-                                ))
-                            }
+                    p #per-feed-rules-empty.filters-empty hidden[!per_feed_rules.is_empty()] {
+                        "No per-feed rules yet. Select a specific feed in Scope to target one subscription."
+                    }
+                    div #per-feed-rules-list.rules-list hidden[per_feed_rules.is_empty()] {
+                        @for rule in per_feed_rules {
+                            (render_rule_row(
+                                rule,
+                                rule.feed_id.map(|id| feed_titles.get(&id).copied().unwrap_or("Unknown feed")),
+                            ))
                         }
                     }
                 }
             }
         }
+        (render_edit_rule_modal(&feeds))
     }
 }
 
@@ -199,13 +198,16 @@ fn render_add_rule_form(feeds: &[(FeedId, &str)], selected_feed_id: Option<FeedI
                 }
 
                 div.field-row.rule-pattern-row {
-                    label #rule-pattern-label.field-label for="rule-pattern" { "Pattern" }
+                    label #rule-pattern-label.field-label for="rule-pattern" { "Keyword / phrase" }
                     input #rule-pattern.input
                         type="text"
                         name="pattern"
-                        placeholder="e.g. sponsored, giveaway"
+                        placeholder="e.g. sponsored"
                         maxlength="500"
                         required;
+                    p #rule-pattern-hint.field-hint {
+                        "Matches as a case-insensitive substring."
+                    }
                 }
 
                 div #rule-threshold-row.field-row.rule-threshold-row hidden {
@@ -216,7 +218,7 @@ fn render_add_rule_form(feeds: &[(FeedId, &str)], selected_feed_id: Option<FeedI
                     input #rule-threshold.rule-range
                         type="range"
                         name="threshold"
-                        min="0.50"
+                        min="0.30"
                         max="0.95"
                         step="0.05"
                         value="0.75";
@@ -241,9 +243,38 @@ fn render_rule_row(rule: &TriageRule, feed_title: Option<&str>) -> Html {
     };
     let toggle_label = if rule.enabled { "Disable" } else { "Enable" };
     let matcher_summary = format_matcher_summary(&rule.matcher);
+    let feed_id_attr = rule.feed_id.map_or_else(String::new, |id| id.to_string());
+    let (matcher_kind, matcher_field, matcher_pattern, matcher_threshold) = match &rule.matcher {
+        TriageMatcher::Keyword { pattern, field } => {
+            ("keyword", field.as_str(), pattern.as_str(), String::new())
+        }
+        TriageMatcher::Regex { pattern, field } => {
+            ("regex", field.as_str(), pattern.as_str(), String::new())
+        }
+        TriageMatcher::Author { pattern } => ("author", "any", pattern.as_str(), String::new()),
+        TriageMatcher::Semantic {
+            criterion,
+            threshold,
+        } => (
+            "semantic",
+            "any",
+            criterion.as_str(),
+            format!("{:.2}", threshold.value()),
+        ),
+    };
 
     html! {
-        article.rule-row.is-disabled[!rule.enabled] data-rule-id=(rule.id) {
+        article.rule-row.is-disabled[!rule.enabled]
+            data-rule-id=(rule.id)
+            data-rule-name=(rule.name.as_str())
+            data-rule-feed-id=(feed_id_attr)
+            data-rule-action=(rule.action.as_str())
+            data-rule-enabled=(rule.enabled)
+            data-rule-matcher-kind=(matcher_kind)
+            data-rule-field=(matcher_field)
+            data-rule-pattern=(matcher_pattern)
+            data-rule-threshold=(matcher_threshold)
+        {
             div.rule-main {
                 div.rule-title-line {
                     span.rule-name { (rule.name.as_str()) }
@@ -265,6 +296,12 @@ fn render_rule_row(rule: &TriageRule, feed_title: Option<&str>) -> Html {
             div.rule-actions {
                 button.btn.btn-sm
                     type="button"
+                    data-edit-rule-id=(rule.id)
+                {
+                    "Edit"
+                }
+                button.btn.btn-sm
+                    type="button"
                     data-toggle-rule-id=(rule.id)
                     data-rule-enabled=(rule.enabled)
                 {
@@ -275,6 +312,112 @@ fn render_rule_row(rule: &TriageRule, feed_title: Option<&str>) -> Html {
                     data-delete-rule-id=(rule.id)
                 {
                     "Delete"
+                }
+            }
+        }
+    }
+}
+
+fn render_edit_rule_modal(feeds: &[(FeedId, &str)]) -> Html {
+    html! {
+        div #edit-rule-modal.modal hidden role="dialog" aria-modal="true" aria-labelledby="edit-rule-modal-title" {
+            div.modal-backdrop data-close-modal {}
+            div.modal-card.modal-card-wide {
+                div.modal-header {
+                    h2 #edit-rule-modal-title { "Edit rule" }
+                    button.icon-btn type="button" data-close-modal aria-label="Close modal" { "×" }
+                }
+                div.modal-body {
+                    form #edit-rule-form.triage-rule-form {
+                        input #edit-rule-id type="hidden" name="id" value="";
+
+                        div.field-row {
+                            label.field-label for="edit-rule-name" { "Rule name" }
+                            input #edit-rule-name.input
+                                type="text"
+                                name="name"
+                                maxlength="500"
+                                required;
+                        }
+
+                        div.field-row {
+                            label.field-label for="edit-rule-feed-id" { "Scope" }
+                            select #edit-rule-feed-id.select name="feed_id" {
+                                option value="" { "Global (all feeds)" }
+                                @for (feed_id, title) in feeds {
+                                    option value=(feed_id) { (*title) }
+                                }
+                            }
+                        }
+
+                        div.field-row {
+                            label.field-label for="edit-rule-action" { "Action" }
+                            select #edit-rule-action.select name="action" {
+                                option value="mute" { "Mute" }
+                                option value="highlight" { "Highlight" }
+                            }
+                        }
+
+                        div.field-row {
+                            label.field-label for="edit-rule-matcher-kind" { "Matcher" }
+                            select #edit-rule-matcher-kind.select name="matcher_kind" {
+                                option value="keyword" { "Keyword" }
+                                option value="regex" { "Regex" }
+                                option value="author" { "Author" }
+                                option value="semantic" { "Semantic (Tier 1)" }
+                            }
+                        }
+
+                        div #edit-rule-field-row.field-row {
+                            label.field-label for="edit-rule-field" { "Field" }
+                            select #edit-rule-field.select name="field" {
+                                option value="any" { "Any (title, body, author)" }
+                                option value="title" { "Title" }
+                                option value="body" { "Body" }
+                                option value="author" { "Author" }
+                            }
+                        }
+
+                        div.field-row.rule-pattern-row {
+                            label #edit-rule-pattern-label.field-label for="edit-rule-pattern" { "Keyword / phrase" }
+                            input #edit-rule-pattern.input
+                                type="text"
+                                name="pattern"
+                                maxlength="500"
+                                required;
+                            p #edit-rule-pattern-hint.field-hint {
+                                "Matches as a case-insensitive substring."
+                            }
+                        }
+
+                        div #edit-rule-threshold-row.field-row.rule-threshold-row hidden {
+                            label.field-label for="edit-rule-threshold" {
+                                "Confidence threshold: "
+                                span #edit-rule-threshold-value { "75%" }
+                            }
+                            input #edit-rule-threshold.rule-range
+                                type="range"
+                                name="threshold"
+                                min="0.30"
+                                max="0.95"
+                                step="0.05"
+                                value="0.75";
+                        }
+
+                        div.rule-enabled-row {
+                            label.checkbox-row {
+                                input #edit-rule-enabled type="checkbox" name="enabled" checked;
+                                "Enabled"
+                            }
+                        }
+
+                        div #edit-rule-error.form-error.rule-error-row hidden role="alert" {}
+
+                        div.rule-submit-row.modal-footer {
+                            button.btn type="button" data-close-modal { "Cancel" }
+                            button #btn-save-rule.btn.btn-primary type="submit" { "Save changes" }
+                        }
+                    }
                 }
             }
         }

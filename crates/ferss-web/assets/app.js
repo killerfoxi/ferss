@@ -2661,81 +2661,283 @@
   }
 
   function initTriageControls() {
-    const form = qs("#triage-rule-form");
-    const kindSelect = qs("#rule-matcher-kind");
-    const fieldRow = qs("#rule-field-row");
-    const thresholdRow = qs("#rule-threshold-row");
-    const thresholdInput = qs("#rule-threshold");
-    const thresholdValue = qs("#rule-threshold-value");
-    const patternLabel = qs("#rule-pattern-label");
-    const patternInput = qs("#rule-pattern");
-    const errorEl = qs("#triage-form-error");
+    const addForm = qs("#triage-rule-form");
+    const editForm = qs("#edit-rule-form");
+    const reapplyBtn = qs("#btn-reapply-triage");
+    if (!addForm && !editForm && !reapplyBtn) return;
 
-    function syncMatcherInputs() {
-      if (!kindSelect) return;
-      const kind = kindSelect.value;
-      const showField = kind === "keyword" || kind === "regex";
-      const showThreshold = kind === "semantic";
-      if (fieldRow) fieldRow.hidden = !showField;
-      if (thresholdRow) thresholdRow.hidden = !showThreshold;
-      if (patternLabel) {
-        patternLabel.textContent =
-          kind === "semantic"
-            ? "Criterion"
-            : kind === "regex"
-              ? "Regex pattern"
-              : kind === "author"
-                ? "Author substring"
-                : "Keyword / phrase";
-      }
-      if (patternInput) {
-        patternInput.placeholder =
-          kind === "semantic"
-            ? "e.g. deep technical postmortem or benchmarks"
-            : kind === "regex"
-              ? "e.g. \\bsponsored\\b"
-              : kind === "author"
-                ? "e.g. Editorial Bot"
-                : "e.g. sponsored, giveaway";
-      }
-    }
-
-    if (kindSelect) {
-      syncMatcherInputs();
-      kindSelect.addEventListener("change", syncMatcherInputs);
-    }
-
-    if (thresholdInput && thresholdValue) {
-      const updatePct = () => {
+    function bindMatcherControls({
+      kindSelect,
+      fieldRow,
+      thresholdRow,
+      thresholdInput,
+      thresholdValue,
+      patternLabel,
+      patternInput,
+      patternHint,
+    }) {
+      function updatePct() {
+        if (!thresholdInput || !thresholdValue) return;
         const pct = Math.round((Number(thresholdInput.value) || 0.75) * 100);
         thresholdValue.textContent = `${pct}%`;
-      };
-      updatePct();
-      thresholdInput.addEventListener("input", updatePct);
+      }
+
+      function sync() {
+        if (!kindSelect) return;
+        const kind = kindSelect.value;
+        const showField = kind === "keyword" || kind === "regex";
+        const showThreshold = kind === "semantic";
+        if (fieldRow) fieldRow.hidden = !showField;
+        if (thresholdRow) thresholdRow.hidden = !showThreshold;
+        if (patternLabel) {
+          patternLabel.textContent =
+            kind === "semantic"
+              ? "Criterion"
+              : kind === "regex"
+                ? "Regex pattern"
+                : kind === "author"
+                  ? "Author substring"
+                  : "Keyword / phrase";
+        }
+        if (patternInput) {
+          patternInput.placeholder =
+            kind === "semantic"
+              ? "e.g. Rust programming, AI security or tooling"
+              : kind === "regex"
+                ? "e.g. \\b\\d{2}c3\\b|chaos communication congress"
+                : kind === "author"
+                  ? "e.g. Editorial Bot"
+                  : "e.g. sponsored";
+        }
+        if (patternHint) {
+          patternHint.textContent =
+            kind === "semantic"
+              ? "Separate multiple topics with commas, semicolons, or newlines; matches if any topic meets the threshold."
+              : kind === "regex"
+                ? "Case-insensitive regular expression (use | for alternatives)."
+                : kind === "author"
+                  ? "Case-insensitive substring matched against the entry author."
+                  : "Matches as a case-insensitive substring.";
+        }
+        updatePct();
+      }
+
+      if (kindSelect) {
+        kindSelect.addEventListener("change", sync);
+      }
+      if (thresholdInput) {
+        thresholdInput.addEventListener("input", updatePct);
+      }
+      sync();
+      return { sync, updatePct };
     }
 
-    if (form) {
-      form.addEventListener("submit", async (event) => {
+    const addMatcher = bindMatcherControls({
+      kindSelect: qs("#rule-matcher-kind"),
+      fieldRow: qs("#rule-field-row"),
+      thresholdRow: qs("#rule-threshold-row"),
+      thresholdInput: qs("#rule-threshold"),
+      thresholdValue: qs("#rule-threshold-value"),
+      patternLabel: qs("#rule-pattern-label"),
+      patternInput: qs("#rule-pattern"),
+      patternHint: qs("#rule-pattern-hint"),
+    });
+
+    const editMatcher = bindMatcherControls({
+      kindSelect: qs("#edit-rule-matcher-kind"),
+      fieldRow: qs("#edit-rule-field-row"),
+      thresholdRow: qs("#edit-rule-threshold-row"),
+      thresholdInput: qs("#edit-rule-threshold"),
+      thresholdValue: qs("#edit-rule-threshold-value"),
+      patternLabel: qs("#edit-rule-pattern-label"),
+      patternInput: qs("#edit-rule-pattern"),
+      patternHint: qs("#edit-rule-pattern-hint"),
+    });
+
+    function buildMatcherPayload(kind, field, pattern, threshold) {
+      if (kind === "keyword") {
+        return { kind: "keyword", pattern, field };
+      }
+      if (kind === "regex") {
+        return { kind: "regex", pattern, field };
+      }
+      if (kind === "author") {
+        return { kind: "author", pattern };
+      }
+      return { kind: "semantic", criterion: pattern, threshold };
+    }
+
+    function formatMatcherSummary(matcher) {
+      if (!matcher) return "";
+      if (matcher.kind === "keyword") {
+        return `Keyword "${matcher.pattern}" in ${matcher.field}`;
+      }
+      if (matcher.kind === "regex") {
+        return `Regex /${matcher.pattern}/ in ${matcher.field}`;
+      }
+      if (matcher.kind === "author") {
+        return `Author "${matcher.pattern}"`;
+      }
+      const pct = Math.round((Number(matcher.threshold) || 0) * 100);
+      return `Semantic "${matcher.criterion}" ≥ ${pct}%`;
+    }
+
+    function feedTitleForId(feedId) {
+      if (!feedId) return null;
+      const opt = qs(`#rule-feed-id option[value="${CSS.escape(feedId)}"]`) ||
+        qs(`#edit-rule-feed-id option[value="${CSS.escape(feedId)}"]`);
+      return opt ? opt.textContent : "Unknown feed";
+    }
+
+    function buildRuleRow(rule) {
+      const actionIsHighlight = rule.action === "highlight";
+      const matcher = rule.matcher || {};
+      const matcherKind = matcher.kind || "keyword";
+      const matcherField = matcher.field || "any";
+      const matcherPattern =
+        matcherKind === "semantic" ? matcher.criterion || "" : matcher.pattern || "";
+      const matcherThreshold =
+        matcherKind === "semantic" && typeof matcher.threshold === "number"
+          ? matcher.threshold.toFixed(2)
+          : "";
+
+      const article = document.createElement("article");
+      article.className = rule.enabled ? "rule-row" : "rule-row is-disabled";
+      article.dataset.ruleId = rule.id;
+      article.dataset.ruleName = rule.name;
+      article.dataset.ruleFeedId = rule.feed_id || "";
+      article.dataset.ruleAction = rule.action;
+      article.dataset.ruleEnabled = String(Boolean(rule.enabled));
+      article.dataset.ruleMatcherKind = matcherKind;
+      article.dataset.ruleField = matcherField;
+      article.dataset.rulePattern = matcherPattern;
+      article.dataset.ruleThreshold = matcherThreshold;
+
+      const main = document.createElement("div");
+      main.className = "rule-main";
+
+      const titleLine = document.createElement("div");
+      titleLine.className = "rule-title-line";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "rule-name";
+      nameSpan.textContent = rule.name;
+      titleLine.appendChild(nameSpan);
+
+      const badge = document.createElement("span");
+      badge.className = actionIsHighlight
+        ? "triage-badge triage-badge-highlight"
+        : "triage-badge triage-badge-muted";
+      badge.textContent = actionIsHighlight ? "Highlight" : "Mute";
+      titleLine.appendChild(badge);
+
+      if (rule.feed_id) {
+        const scopePill = document.createElement("span");
+        scopePill.className = "rule-scope-pill";
+        scopePill.textContent = feedTitleForId(rule.feed_id) || "Unknown feed";
+        titleLine.appendChild(scopePill);
+      }
+
+      if (!rule.enabled) {
+        const disabledLabel = document.createElement("span");
+        disabledLabel.className = "rule-disabled-label";
+        disabledLabel.textContent = "Disabled";
+        titleLine.appendChild(disabledLabel);
+      }
+
+      const matcherP = document.createElement("p");
+      matcherP.className = "rule-matcher";
+      matcherP.textContent = formatMatcherSummary(matcher);
+
+      main.append(titleLine, matcherP);
+
+      const actions = document.createElement("div");
+      actions.className = "rule-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-sm";
+      editBtn.dataset.editRuleId = rule.id;
+      editBtn.textContent = "Edit";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "btn btn-sm";
+      toggleBtn.dataset.toggleRuleId = rule.id;
+      toggleBtn.dataset.ruleEnabled = String(Boolean(rule.enabled));
+      toggleBtn.textContent = rule.enabled ? "Disable" : "Enable";
+
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className = "btn btn-sm btn-danger";
+      deleteBtn.dataset.deleteRuleId = rule.id;
+      deleteBtn.textContent = "Delete";
+
+      actions.append(editBtn, toggleBtn, deleteBtn);
+      article.append(main, actions);
+      return article;
+    }
+
+    function syncRuleGroups() {
+      for (const prefix of ["global", "per-feed"]) {
+        const list = qs(`#${prefix}-rules-list`);
+        const empty = qs(`#${prefix}-rules-empty`);
+        const countEl = qs(`#${prefix}-rules-count`);
+        const count = list ? qsa(".rule-row", list).length : 0;
+        if (countEl) countEl.textContent = String(count);
+        if (empty) empty.hidden = count > 0;
+        if (list) list.hidden = count === 0;
+      }
+    }
+
+    function targetListForRule(rule) {
+      return qs(rule.feed_id ? "#per-feed-rules-list" : "#global-rules-list");
+    }
+
+    function openEditRuleModal(row) {
+      const idInput = qs("#edit-rule-id");
+      const nameInput = qs("#edit-rule-name");
+      const feedSelect = qs("#edit-rule-feed-id");
+      const actionSelect = qs("#edit-rule-action");
+      const kindSelect = qs("#edit-rule-matcher-kind");
+      const fieldSelect = qs("#edit-rule-field");
+      const patternInput = qs("#edit-rule-pattern");
+      const thresholdInput = qs("#edit-rule-threshold");
+      const enabledInput = qs("#edit-rule-enabled");
+      const errorEl = qs("#edit-rule-error");
+      if (!editForm || !idInput || !nameInput) return;
+
+      idInput.value = row.dataset.ruleId || "";
+      nameInput.value = row.dataset.ruleName || "";
+      if (feedSelect) feedSelect.value = row.dataset.ruleFeedId || "";
+      if (actionSelect) actionSelect.value = row.dataset.ruleAction || "mute";
+      if (kindSelect) kindSelect.value = row.dataset.ruleMatcherKind || "keyword";
+      if (fieldSelect) fieldSelect.value = row.dataset.ruleField || "any";
+      if (patternInput) patternInput.value = row.dataset.rulePattern || "";
+      if (thresholdInput) {
+        thresholdInput.value = row.dataset.ruleThreshold || "0.75";
+      }
+      if (enabledInput) enabledInput.checked = row.dataset.ruleEnabled === "true";
+      hideFormError(errorEl);
+      editMatcher.sync();
+      openModal("edit-rule-modal", { focusSelector: "#edit-rule-name" });
+    }
+
+    if (addForm) {
+      const errorEl = qs("#triage-form-error");
+      addForm.addEventListener("submit", async (event) => {
         event.preventDefault();
         hideFormError(errorEl);
-        const name = qs("#rule-name")?.value.trim() || "";
+        const nameInput = qs("#rule-name");
+        const name = nameInput?.value.trim() || "";
         const feedId = qs("#rule-feed-id")?.value.trim() || "";
         const action = qs("#rule-action")?.value || "mute";
-        const kind = kindSelect?.value || "keyword";
+        const kind = qs("#rule-matcher-kind")?.value || "keyword";
         const field = qs("#rule-field")?.value || "any";
+        const patternInput = qs("#rule-pattern");
         const pattern = patternInput?.value.trim() || "";
-        const threshold = Number(thresholdInput?.value || "0.75");
-
-        let matcher;
-        if (kind === "keyword") {
-          matcher = { kind: "keyword", pattern, field };
-        } else if (kind === "regex") {
-          matcher = { kind: "regex", pattern, field };
-        } else if (kind === "author") {
-          matcher = { kind: "author", pattern };
-        } else {
-          matcher = { kind: "semantic", criterion: pattern, threshold };
-        }
+        const threshold = Number(qs("#rule-threshold")?.value || "0.75");
+        const matcher = buildMatcherPayload(kind, field, pattern, threshold);
 
         const submitBtn = qs("#btn-add-rule");
         if (submitBtn) {
@@ -2743,7 +2945,7 @@
           submitBtn.textContent = "Adding…";
         }
         try {
-          await api("/api/triage/rules", {
+          const data = await api("/api/triage/rules", {
             method: "POST",
             body: {
               name,
@@ -2753,7 +2955,16 @@
               enabled: true,
             },
           });
-          window.location.reload();
+          if (data?.rule) {
+            const list = targetListForRule(data.rule);
+            if (list) list.appendChild(buildRuleRow(data.rule));
+            syncRuleGroups();
+          }
+          if (nameInput) nameInput.value = "";
+          if (patternInput) patternInput.value = "";
+          addMatcher.sync();
+          nameInput?.focus();
+          toast("Rule added");
         } catch (err) {
           showFormError(errorEl, err.message);
         } finally {
@@ -2765,7 +2976,68 @@
       });
     }
 
-    const reapplyBtn = qs("#btn-reapply-triage");
+    if (editForm) {
+      const errorEl = qs("#edit-rule-error");
+      editForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        hideFormError(errorEl);
+        const ruleId = qs("#edit-rule-id")?.value.trim() || "";
+        if (!ruleId) return;
+        const name = qs("#edit-rule-name")?.value.trim() || "";
+        const feedId = qs("#edit-rule-feed-id")?.value.trim() || "";
+        const action = qs("#edit-rule-action")?.value || "mute";
+        const kind = qs("#edit-rule-matcher-kind")?.value || "keyword";
+        const field = qs("#edit-rule-field")?.value || "any";
+        const pattern = qs("#edit-rule-pattern")?.value.trim() || "";
+        const threshold = Number(qs("#edit-rule-threshold")?.value || "0.75");
+        const enabled = Boolean(qs("#edit-rule-enabled")?.checked);
+        const matcher = buildMatcherPayload(kind, field, pattern, threshold);
+
+        const saveBtn = qs("#btn-save-rule");
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Saving…";
+        }
+        try {
+          const data = await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
+            method: "PATCH",
+            body: {
+              name,
+              feed_id: feedId || null,
+              action,
+              matcher,
+              enabled,
+            },
+          });
+          if (data?.rule) {
+            const newRow = buildRuleRow(data.rule);
+            const existingRow = qs(`.rule-row[data-rule-id="${CSS.escape(ruleId)}"]`);
+            const targetList = targetListForRule(data.rule);
+            if (existingRow && targetList) {
+              if (existingRow.parentElement === targetList) {
+                existingRow.replaceWith(newRow);
+              } else {
+                existingRow.remove();
+                targetList.appendChild(newRow);
+              }
+            } else if (targetList) {
+              targetList.appendChild(newRow);
+            }
+            syncRuleGroups();
+          }
+          closeModals();
+          toast("Rule updated");
+        } catch (err) {
+          showFormError(errorEl, err.message);
+        } finally {
+          if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save changes";
+          }
+        }
+      });
+    }
+
     if (reapplyBtn) {
       reapplyBtn.addEventListener("click", async () => {
         const prevText = reapplyBtn.textContent;
@@ -2793,6 +3065,13 @@
     const main = qs("#main-content");
     if (main) {
       main.addEventListener("click", async (event) => {
+        const editBtn = closestEl(event.target, "[data-edit-rule-id]");
+        if (editBtn) {
+          const row = editBtn.closest(".rule-row");
+          if (row) openEditRuleModal(row);
+          return;
+        }
+
         const toggleBtn = closestEl(event.target, "[data-toggle-rule-id]");
         if (toggleBtn) {
           const ruleId = toggleBtn.dataset.toggleRuleId || "";
@@ -2800,11 +3079,15 @@
           if (!ruleId) return;
           toggleBtn.disabled = true;
           try {
-            await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
+            const data = await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
               method: "PATCH",
               body: { enabled: !currentlyEnabled },
             });
-            window.location.reload();
+            const row = toggleBtn.closest(".rule-row");
+            if (row && data?.rule) {
+              row.replaceWith(buildRuleRow(data.rule));
+            }
+            toast(data?.rule?.enabled ? "Rule enabled" : "Rule disabled");
           } catch (err) {
             toggleBtn.disabled = false;
             toast(err.message, { type: "error" });
@@ -2821,7 +3104,10 @@
             await api(`/api/triage/rules/${encodeURIComponent(ruleId)}`, {
               method: "DELETE",
             });
-            window.location.reload();
+            const row = deleteBtn.closest(".rule-row");
+            if (row) row.remove();
+            syncRuleGroups();
+            toast("Rule deleted");
           } catch (err) {
             deleteBtn.disabled = false;
             toast(err.message, { type: "error" });

@@ -1,4 +1,4 @@
-//! Feature-gated embedded Tier 1 `candle` `ModernBERT` zero-shot NLI classifier.
+//! Feature-gated embedded Tier 1 `candle` zero-shot NLI classifier (`ModernBERT` and `XLM-RoBERTa`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -8,7 +8,9 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
+use candle_nn::ops::softmax_last_dim;
 use candle_transformers::models::modernbert::{self, ModernBertForSequenceClassification};
+use candle_transformers::models::xlm_roberta::{self, XLMRobertaForSequenceClassification};
 use thiserror::Error;
 use tokenizers::{EncodeOptions, PaddingParams, Tokenizer, TruncationParams};
 
@@ -101,8 +103,13 @@ struct LabelIndices {
     num_labels: usize,
 }
 
+enum SequenceClassifierModel {
+    ModernBert(ModernBertForSequenceClassification),
+    XlmRoberta(XLMRobertaForSequenceClassification),
+}
+
 struct CachedModel {
-    model: ModernBertForSequenceClassification,
+    model: SequenceClassifierModel,
     tokenizer: Tokenizer,
     label_indices: LabelIndices,
     max_seq_len: usize,
@@ -110,7 +117,8 @@ struct CachedModel {
     last_used: Instant,
 }
 
-/// Embedded `candle` `ModernBERT` zero-shot NLI scorer supporting lazy load and idle RAM unloading.
+/// Embedded `candle` zero-shot NLI scorer supporting `ModernBERT` and `XLM-RoBERTa`
+/// sequence-classification models with lazy load and idle RAM unloading.
 ///
 /// Model weights are loaded safely into memory via [`VarBuilder::from_buffered_safetensors`] on
 /// the first scoring request (never during construction) and dropped automatically once idle for
@@ -326,14 +334,28 @@ fn score_batch_blocking(
         let attention_mask = Tensor::from_vec(flat_mask, (batch_size, seq_len), device)
             .map_err(|err| candle_err(&err))?;
 
-        // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1 already
-        // applies softmax over the label dimension, returning class probabilities summing to 1.0.
-        let probabilities = cached
-            .model
-            .forward(&input_ids, &attention_mask)
-            .map_err(|err| candle_err(&err))?
-            .to_vec2::<f32>()
-            .map_err(|err| candle_err(&err))?;
+        let probabilities = match &cached.model {
+            SequenceClassifierModel::ModernBert(model) => {
+                // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1
+                // already applies softmax over the label dimension.
+                model
+                    .forward(&input_ids, &attention_mask)
+                    .map_err(|err| candle_err(&err))?
+                    .to_vec2::<f32>()
+                    .map_err(|err| candle_err(&err))?
+            }
+            SequenceClassifierModel::XlmRoberta(model) => {
+                let token_type_ids = Tensor::zeros((batch_size, seq_len), DType::U32, device)
+                    .map_err(|err| candle_err(&err))?;
+                let logits = model
+                    .forward(&input_ids, &attention_mask, &token_type_ids)
+                    .map_err(|err| candle_err(&err))?;
+                softmax_last_dim(&logits)
+                    .map_err(|err| candle_err(&err))?
+                    .to_vec2::<f32>()
+                    .map_err(|err| candle_err(&err))?
+            }
+        };
         cached.last_used = Instant::now();
         drop(guard);
         (probabilities, label_indices)
@@ -368,26 +390,10 @@ fn load_cached_model(
         std::fs::read(&config_path).map_err(|err| SemanticScoreError::Inference {
             reason: format!("failed to read '{}': {err}", config_path.display()),
         })?;
-    let mut config: modernbert::Config =
+    let meta: ModelMeta =
         serde_json::from_slice(&config_bytes).map_err(|err| SemanticScoreError::Inference {
-            reason: format!("invalid ModernBERT config.json: {err}"),
+            reason: format!("invalid model config.json: {err}"),
         })?;
-    if config.classifier_config.is_none() {
-        // Work around `candle-transformers` 0.11.1 typing `label2id` as `HashMap<String, String>`
-        // (Hugging Face checkpoints emit integer IDs) and combining `#[serde(default)]` with
-        // `#[serde(flatten)]` on `Option<ClassifierConfig>`, which silently yields `None`.
-        let classifier_cfg: RawClassifierConfig =
-            serde_json::from_slice(&config_bytes).map_err(|err| SemanticScoreError::Inference {
-                reason: format!("ModernBERT config.json is missing classifier metadata: {err}"),
-            })?;
-        config.classifier_config = Some(modernbert::ClassifierConfig {
-            id2label: classifier_cfg.id2label,
-            label2id: HashMap::new(),
-            classifier_pooling: classifier_cfg.classifier_pooling,
-        });
-    }
-    let label_indices = resolve_label_indices(&config)?;
-    let max_seq_len = config.max_position_embeddings.min(MAX_SEQUENCE_TOKENS);
 
     let tokenizer_path = model_dir.join("tokenizer.json");
     let tokenizer =
@@ -405,35 +411,116 @@ fn load_cached_model(
         })?;
     let vb = VarBuilder::from_buffered_safetensors(weights_bytes, DType::F32, device)
         .map_err(|err| candle_err(&err))?;
-    let model =
-        ModernBertForSequenceClassification::load(vb, &config).map_err(|err| candle_err(&err))?;
+
+    let (model, label_indices, max_seq_len, pad_token_id) = match meta.model_type.as_deref() {
+        Some("xlm-roberta") => load_xlm_roberta_model(&config_bytes, meta.id2label.as_ref(), vb)?,
+        Some("modernbert") | None => load_modernbert_model(&config_bytes, meta, vb)?,
+        Some(other) => {
+            return Err(SemanticScoreError::Inference {
+                reason: format!(
+                    "unsupported local ML model_type '{other}' (expected 'modernbert' or 'xlm-roberta')"
+                ),
+            });
+        }
+    };
 
     Ok(CachedModel {
         model,
         tokenizer,
         label_indices,
         max_seq_len,
-        pad_token_id: config.pad_token_id,
+        pad_token_id,
         last_used: Instant::now(),
     })
 }
 
+type LoadedModelParts = (SequenceClassifierModel, LabelIndices, usize, u32);
+
+fn load_xlm_roberta_model(
+    config_bytes: &[u8],
+    id2label: Option<&HashMap<String, String>>,
+    vb: VarBuilder<'_>,
+) -> Result<LoadedModelParts, SemanticScoreError> {
+    let cfg: xlm_roberta::Config =
+        serde_json::from_slice(config_bytes).map_err(|err| SemanticScoreError::Inference {
+            reason: format!("invalid XLM-RoBERTa config.json: {err}"),
+        })?;
+    let id2label = id2label.ok_or_else(|| SemanticScoreError::Inference {
+        reason: "XLM-RoBERTa config.json is missing classifier id2label metadata".to_owned(),
+    })?;
+    let label_indices = resolve_label_indices(id2label)?;
+    let pad_offset = usize::try_from(cfg.pad_token_id)
+        .unwrap_or(1)
+        .saturating_add(1);
+    let max_seq_len = cfg
+        .max_position_embeddings
+        .saturating_sub(pad_offset)
+        .min(MAX_SEQUENCE_TOKENS);
+    let loaded = XLMRobertaForSequenceClassification::new(label_indices.num_labels, &cfg, vb)
+        .map_err(|err| candle_err(&err))?;
+    Ok((
+        SequenceClassifierModel::XlmRoberta(loaded),
+        label_indices,
+        max_seq_len,
+        cfg.pad_token_id,
+    ))
+}
+
+fn load_modernbert_model(
+    config_bytes: &[u8],
+    meta: ModelMeta,
+    vb: VarBuilder<'_>,
+) -> Result<LoadedModelParts, SemanticScoreError> {
+    let mut cfg: modernbert::Config =
+        serde_json::from_slice(config_bytes).map_err(|err| SemanticScoreError::Inference {
+            reason: format!("invalid ModernBERT config.json: {err}"),
+        })?;
+    if cfg.classifier_config.is_none() {
+        // Work around `candle-transformers` 0.11.1 typing `label2id` as `HashMap<String, String>`
+        // (Hugging Face checkpoints emit integer IDs) and combining `#[serde(default)]` with
+        // `#[serde(flatten)]` on `Option<ClassifierConfig>`, which silently yields `None`.
+        let id2label = meta.id2label.ok_or_else(|| SemanticScoreError::Inference {
+            reason: "ModernBERT config.json is missing classifier id2label metadata".to_owned(),
+        })?;
+        cfg.classifier_config = Some(modernbert::ClassifierConfig {
+            id2label,
+            label2id: HashMap::new(),
+            classifier_pooling: meta.classifier_pooling,
+        });
+    }
+    let id2label = &cfg
+        .classifier_config
+        .as_ref()
+        .ok_or_else(|| SemanticScoreError::Inference {
+            reason: "ModernBERT config.json is missing classifier id2label metadata".to_owned(),
+        })?
+        .id2label;
+    let label_indices = resolve_label_indices(id2label)?;
+    let max_seq_len = cfg.max_position_embeddings.min(MAX_SEQUENCE_TOKENS);
+    let loaded =
+        ModernBertForSequenceClassification::load(vb, &cfg).map_err(|err| candle_err(&err))?;
+    Ok((
+        SequenceClassifierModel::ModernBert(loaded),
+        label_indices,
+        max_seq_len,
+        cfg.pad_token_id,
+    ))
+}
+
 #[derive(Debug, serde::Deserialize)]
-struct RawClassifierConfig {
-    id2label: HashMap<String, String>,
+struct ModelMeta {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    id2label: Option<HashMap<String, String>>,
     #[serde(default)]
     classifier_pooling: modernbert::ClassifierPooling,
 }
 
-fn resolve_label_indices(config: &modernbert::Config) -> Result<LabelIndices, SemanticScoreError> {
-    let classifier_cfg =
-        config
-            .classifier_config
-            .as_ref()
-            .ok_or_else(|| SemanticScoreError::Inference {
-                reason: "ModernBERT config.json is missing classifier id2label metadata".to_owned(),
-            })?;
-    let num_labels = classifier_cfg.id2label.len();
+fn resolve_label_indices(
+    id2label: &HashMap<String, String>,
+) -> Result<LabelIndices, SemanticScoreError> {
+    let num_labels = id2label.len();
     if num_labels < 2 {
         return Err(SemanticScoreError::Inference {
             reason: format!("expected at least 2 classification labels, found {num_labels}"),
@@ -442,7 +529,7 @@ fn resolve_label_indices(config: &modernbert::Config) -> Result<LabelIndices, Se
 
     let mut entailment_idx = None;
     let mut contradiction_idx = None;
-    for (raw_id, raw_label) in &classifier_cfg.id2label {
+    for (raw_id, raw_label) in id2label {
         let Ok(idx) = raw_id.trim().parse::<usize>() else {
             return Err(SemanticScoreError::Inference {
                 reason: format!("non-integer id2label key '{raw_id}'"),
@@ -796,6 +883,163 @@ mod tests {
             scorer.status(),
             ClassifierStatus::Unavailable { reason } if reason.contains("ferss models pull")
         ));
+        Ok(())
+    }
+
+    fn write_synthetic_xlm_roberta(dir: &Path) -> Result<ModelId, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(dir)?;
+        let model_id = ModelId::parse("test-org/synth-xlm-roberta")?;
+
+        let vocab_size = 64_usize;
+        let hidden_size = 16_usize;
+        let intermediate_size = 32_usize;
+        let max_position_embeddings = 64_usize;
+        let type_vocab_size = 1_usize;
+        let config_json = serde_json::json!({
+            "model_type": "xlm-roberta",
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": intermediate_size,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.1,
+            "attention_probs_dropout_prob": 0.1,
+            "max_position_embeddings": max_position_embeddings,
+            "type_vocab_size": type_vocab_size,
+            "position_embedding_type": "absolute",
+            "layer_norm_eps": 1e-5,
+            "pad_token_id": 1,
+            "id2label": {"0": "entailment", "1": "not_entailment"}
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(&config_json)?)?;
+        write_synthetic_tokenizer(&dir.join("tokenizer.json"))?;
+        write_synthetic_xlm_roberta_weights(
+            &dir.join("model.safetensors"),
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            max_position_embeddings,
+            type_vocab_size,
+        )?;
+        Ok(model_id)
+    }
+
+    fn write_synthetic_xlm_roberta_weights(
+        path: &Path,
+        vocab_size: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        max_position_embeddings: usize,
+        type_vocab_size: usize,
+    ) -> Result<(), candle_core::Error> {
+        let dev = Device::Cpu;
+        let ones_h = Tensor::ones((hidden_size,), DType::F32, &dev)?;
+        let zeros_h = Tensor::zeros((hidden_size,), DType::F32, &dev)?;
+        let zeros_i = Tensor::zeros((intermediate_size,), DType::F32, &dev)?;
+        let p = "roberta.encoder.layer.0";
+        let tensors = HashMap::from([
+            (
+                "roberta.embeddings.word_embeddings.weight".to_owned(),
+                Tensor::zeros((vocab_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                "roberta.embeddings.position_embeddings.weight".to_owned(),
+                Tensor::zeros((max_position_embeddings, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                "roberta.embeddings.token_type_embeddings.weight".to_owned(),
+                Tensor::zeros((type_vocab_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                "roberta.embeddings.LayerNorm.weight".to_owned(),
+                ones_h.clone(),
+            ),
+            (
+                "roberta.embeddings.LayerNorm.bias".to_owned(),
+                zeros_h.clone(),
+            ),
+            (
+                format!("{p}.attention.self.query.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.self.query.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.self.key.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.self.key.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.self.value.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.self.value.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.output.dense.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.output.dense.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.output.LayerNorm.weight"),
+                ones_h.clone(),
+            ),
+            (
+                format!("{p}.attention.output.LayerNorm.bias"),
+                zeros_h.clone(),
+            ),
+            (
+                format!("{p}.intermediate.dense.weight"),
+                Tensor::zeros((intermediate_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.intermediate.dense.bias"), zeros_i),
+            (
+                format!("{p}.output.dense.weight"),
+                Tensor::zeros((hidden_size, intermediate_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.output.dense.bias"), zeros_h.clone()),
+            (format!("{p}.output.LayerNorm.weight"), ones_h),
+            (format!("{p}.output.LayerNorm.bias"), zeros_h.clone()),
+            (
+                "classifier.dense.weight".to_owned(),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            ("classifier.dense.bias".to_owned(), zeros_h),
+            (
+                "classifier.out_proj.weight".to_owned(),
+                Tensor::zeros((2, hidden_size), DType::F32, &dev)?,
+            ),
+            // Bias [2.0, 0.0] yields softmax([2, 0])[0] ≈ 0.8808.
+            (
+                "classifier.out_proj.bias".to_owned(),
+                Tensor::from_slice(&[2.0_f32, 0.0_f32], (2,), &dev)?,
+            ),
+        ]);
+        candle_core::safetensors::save(&tensors, path)
+    }
+
+    #[tokio::test]
+    async fn xlm_roberta_loads_and_scores_batch() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let model_dir = temp.path().join("synth-xlmr");
+        let model_id = write_synthetic_xlm_roberta(&model_dir)?;
+
+        let scorer = ModernBertNliScorer::new(LocalMlConfig {
+            model: model_id,
+            model_dir,
+            device: LocalDevicePreference::Cpu,
+            idle_unload: None,
+        })?;
+        let predictions = scorer
+            .score_criteria(
+                "40C3 Nachrichten aus Hamburg",
+                &["Chaos Communication Congress", "sports"],
+            )
+            .await?;
+        assert!(scorer.is_loaded());
+        assert_eq!(predictions.len(), 2);
+        for score in predictions {
+            assert!((score.value() - 0.8808).abs() < 0.02);
+        }
         Ok(())
     }
 

@@ -25,6 +25,7 @@ tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "l
 thiserror = "2.0.24"
 tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "wordpiece", "unigram", "normalizers", "regex", "serialize", "wordlevel", "convert"], optional = true }
 tokio = { version = "1.55.0", default-features = false, features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 turso = { version = "0.8.4", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["serde"] }
 uuid = { version = "1.30.0", default-features = false, features = ["v4", "v7", "serde"] }

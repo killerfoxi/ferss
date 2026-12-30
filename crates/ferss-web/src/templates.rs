@@ -197,21 +197,59 @@ fn entry_header(entry: &StreamEntry, title: &str, rel_time: &str) -> Html {
     }
 }
 
-/// Renders a Highlighted or Muted status pill for triaged entries.
+/// Extracts the concise matched rule/topic label from a persisted `filter_reason` string.
+#[must_use]
+pub fn triage_reason_label(reason: Option<&str>) -> Option<&str> {
+    let trimmed = reason?.trim();
+    let stripped = trimmed
+        .strip_prefix("Rule: ")
+        .or_else(|| trimmed.strip_prefix("Topic: "))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+/// Renders a Highlighted or Muted status pill for triaged entries, including the matched filter name.
 #[must_use]
 pub fn triage_badge(entry: &StreamEntry) -> Html {
+    let raw_reason = entry
+        .filter_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason_label = triage_reason_label(raw_reason);
+
     match entry.filter_state {
         FilterState::Normal => html! {},
-        FilterState::Highlighted => html! {
-            span.triage-badge.triage-badge-highlight title=[entry.filter_reason.as_deref()] {
-                "★ Highlighted"
+        FilterState::Highlighted => {
+            let tooltip = raw_reason.map_or_else(
+                || "Highlighted".to_owned(),
+                |r| format!("Highlighted — {r}"),
+            );
+            html! {
+                span.triage-badge.triage-badge-highlight title=(tooltip) {
+                    @if let Some(label) = reason_label {
+                        "★ "
+                        span.triage-badge-label { (label) }
+                    } @else {
+                        "★ Highlighted"
+                    }
+                }
             }
-        },
-        FilterState::Muted => html! {
-            span.triage-badge.triage-badge-muted title=[entry.filter_reason.as_deref()] {
-                "Muted"
+        }
+        FilterState::Muted => {
+            let tooltip = raw_reason.map_or_else(|| "Muted".to_owned(), |r| format!("Muted — {r}"));
+            html! {
+                span.triage-badge.triage-badge-muted title=(tooltip) {
+                    @if let Some(label) = reason_label {
+                        "Muted · "
+                        span.triage-badge-label { (label) }
+                    } @else {
+                        "Muted"
+                    }
+                }
             }
-        },
+        }
     }
 }
 

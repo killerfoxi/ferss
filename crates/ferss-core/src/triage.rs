@@ -4,8 +4,10 @@
 pub mod local_ml;
 pub mod models;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -98,12 +100,14 @@ pub struct TriageEngine {
 }
 
 struct SemanticCandidate<'a> {
-    scope: u8,
-    action: u8,
-    idx: usize,
     rule: &'a TriageRule,
-    criterion: &'a str,
+    clause_range: Range<usize>,
     threshold: ConfidenceScore,
+}
+
+struct SemanticBatch<'a> {
+    candidates: Vec<SemanticCandidate<'a>>,
+    clauses: Vec<&'a str>,
 }
 
 impl TriageEngine {
@@ -175,62 +179,172 @@ impl TriageEngine {
             return TriageDecision::normal();
         };
 
-        let mut semantic_rules: Vec<SemanticCandidate<'_>> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule_applies_to_feed(rule, input.feed_id))
-            .filter_map(|(idx, rule)| match &rule.matcher {
-                TriageMatcher::Semantic {
-                    criterion,
-                    threshold,
-                } => Some(SemanticCandidate {
-                    scope: scope_rank(rule),
-                    action: action_rank(rule.action),
-                    idx,
-                    rule,
-                    criterion: criterion.as_str(),
-                    threshold: *threshold,
-                }),
-                TriageMatcher::Keyword { .. }
-                | TriageMatcher::Regex { .. }
-                | TriageMatcher::Author { .. } => None,
-            })
-            .collect();
-        if semantic_rules.is_empty() {
+        let Some(batch) = collect_semantic_batch(rules, input.feed_id) else {
             return TriageDecision::normal();
-        }
+        };
         let text = build_semantic_text(input);
         if text.is_empty() {
             return TriageDecision::normal();
         }
-        semantic_rules.sort_by_key(|c| (c.scope, c.action, c.idx));
 
-        let criteria: Vec<&str> = semantic_rules.iter().map(|c| c.criterion).collect();
-
-        let Ok(predictions) = scorer.score_criteria(&text, &criteria).await else {
-            // Semantic classifier errors must never break feed polling or triage reapplication.
-            return TriageDecision::normal();
+        let predictions = match scorer.score_criteria(&text, &batch.clauses).await {
+            Ok(predictions) => predictions,
+            Err(err) => {
+                // Semantic classifier errors must never break feed polling or triage reapplication.
+                tracing::warn!(
+                    feed_id = %input.feed_id,
+                    error = %err,
+                    "semantic triage classification failed; leaving entry normal"
+                );
+                return TriageDecision::normal();
+            }
         };
-        if predictions.len() != semantic_rules.len() {
+        if predictions.len() != batch.clauses.len() {
+            tracing::warn!(
+                feed_id = %input.feed_id,
+                expected = batch.clauses.len(),
+                actual = predictions.len(),
+                "semantic classifier score count mismatch; leaving entry normal"
+            );
             return TriageDecision::normal();
         }
 
-        semantic_rules
-            .into_iter()
-            .zip(predictions)
-            .find(|(candidate, score)| *score >= candidate.threshold)
-            .map_or_else(TriageDecision::normal, |(candidate, score)| {
-                TriageDecision {
-                    filter_state: candidate.rule.action.filter_state(),
-                    relevance_score: Some(score),
-                    filter_reason: Some(format!(
-                        "Topic: {} ({}%)",
-                        candidate.rule.name,
-                        score.as_percent()
-                    )),
-                }
-            })
+        pick_semantic_decision(&batch, &predictions)
     }
+}
+
+fn collect_semantic_batch(rules: &[TriageRule], feed_id: FeedId) -> Option<SemanticBatch<'_>> {
+    struct Entry<'a> {
+        scope: u8,
+        action: u8,
+        idx: usize,
+        rule: &'a TriageRule,
+        clauses: Vec<&'a str>,
+        threshold: ConfidenceScore,
+    }
+
+    let mut entries: Vec<Entry<'_>> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule_applies_to_feed(rule, feed_id))
+        .filter_map(|(idx, rule)| match &rule.matcher {
+            TriageMatcher::Semantic {
+                criterion,
+                threshold,
+            } => {
+                let clauses = split_semantic_clauses(criterion.as_str());
+                (!clauses.is_empty()).then_some(Entry {
+                    scope: scope_rank(rule),
+                    action: action_rank(rule.action),
+                    idx,
+                    rule,
+                    clauses,
+                    threshold: *threshold,
+                })
+            }
+            TriageMatcher::Keyword { .. }
+            | TriageMatcher::Regex { .. }
+            | TriageMatcher::Author { .. } => None,
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by_key(|e| (e.scope, e.action, e.idx));
+
+    let mut clauses = Vec::new();
+    let mut candidates = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let start = clauses.len();
+        clauses.extend(entry.clauses);
+        let end = clauses.len();
+        candidates.push(SemanticCandidate {
+            rule: entry.rule,
+            clause_range: start..end,
+            threshold: entry.threshold,
+        });
+    }
+    Some(SemanticBatch {
+        candidates,
+        clauses,
+    })
+}
+
+fn pick_semantic_decision(
+    batch: &SemanticBatch<'_>,
+    predictions: &[ConfidenceScore],
+) -> TriageDecision {
+    batch
+        .candidates
+        .iter()
+        .find_map(|candidate| {
+            let is_multi_clause = candidate.clause_range.len() > 1;
+            let (best_clause, best_score) = batch.clauses[candidate.clause_range.clone()]
+                .iter()
+                .copied()
+                .zip(predictions[candidate.clause_range.clone()].iter().copied())
+                .reduce(
+                    |(best_c, best_s), (c, s)| {
+                        if s > best_s { (c, s) } else { (best_c, best_s) }
+                    },
+                )?;
+            if best_score < candidate.threshold {
+                return None;
+            }
+            let filter_reason = if is_multi_clause {
+                format!(
+                    "Topic: {} — {} ({}%)",
+                    candidate.rule.name,
+                    best_clause,
+                    best_score.as_percent()
+                )
+            } else {
+                format!(
+                    "Topic: {} ({}%)",
+                    candidate.rule.name,
+                    best_score.as_percent()
+                )
+            };
+            Some(TriageDecision {
+                filter_state: candidate.rule.action.filter_state(),
+                relevance_score: Some(best_score),
+                filter_reason: Some(filter_reason),
+            })
+        })
+        .unwrap_or_else(TriageDecision::normal)
+}
+
+/// Splits a natural-language semantic criterion into independent OR clauses on commas,
+/// semicolons, and newlines, stripping a single leading `or ` or `and ` connector while keeping
+/// mid-phrase conjunctions intact.
+fn split_semantic_clauses(criterion: &str) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let mut clauses = Vec::new();
+    for raw in criterion.split([',', ';', '\n']) {
+        let trimmed = raw.trim();
+        let cleaned = strip_leading_conjunction(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.to_lowercase()) {
+            clauses.push(cleaned);
+        }
+    }
+    clauses
+}
+
+fn strip_leading_conjunction(segment: &str) -> &str {
+    for prefix in ["or ", "and "] {
+        if let Some(rest) = segment
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| segment[prefix.len()..].trim())
+            .filter(|rest| !rest.is_empty())
+        {
+            return rest;
+        }
+    }
+    segment
 }
 
 fn rule_applies_to_feed(rule: &TriageRule, feed_id: FeedId) -> bool {
@@ -727,6 +841,134 @@ mod tests {
                 },
             )
             .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_semantic_clauses_handles_commas_semicolons_newlines_and_leading_or() {
+        let criterion = "Rust programming, Choas Communication Congress (*c3) talks, AI security or tooling, or notable new open source project";
+        assert_eq!(
+            split_semantic_clauses(criterion),
+            vec![
+                "Rust programming",
+                "Choas Communication Congress (*c3) talks",
+                "AI security or tooling",
+                "notable new open source project",
+            ]
+        );
+
+        assert_eq!(
+            split_semantic_clauses("  Rust; rust\n and systems,\n  or,  kernels  "),
+            vec!["Rust", "systems", "or", "kernels"]
+        );
+        assert_eq!(split_semantic_clauses("single topic"), vec!["single topic"]);
+        assert_eq!(split_semantic_clauses(" , ; \n "), [] as [&str; 0]);
+    }
+
+    #[derive(Debug)]
+    struct CapturingScorer {
+        calls: AtomicUsize,
+        captured: std::sync::Mutex<Vec<Vec<String>>>,
+        scores: Vec<f32>,
+    }
+
+    impl SemanticScorer for CapturingScorer {
+        fn status(&self) -> ClassifierStatus {
+            ClassifierStatus::LocalCpu {
+                model: "capturing-encoder".to_owned(),
+            }
+        }
+
+        fn score_criteria<'a>(
+            &'a self,
+            _text: &'a str,
+            criteria: &'a [&'a str],
+        ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.captured.lock() {
+                guard.push(criteria.iter().map(|s| (*s).to_owned()).collect());
+            }
+            let outcome = self
+                .scores
+                .iter()
+                .map(|&v| ConfidenceScore::new(v))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| SemanticScoreError::Inference {
+                    reason: err.to_string(),
+                });
+            Box::pin(async move { outcome })
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_clause_semantic_rule_uses_max_clause_score_and_reports_matched_clause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_id = FeedId::new();
+        let multi = make_rule(
+            None,
+            "Global Tier 2",
+            TriageAction::Highlight,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse(
+                    "Rust programming, Choas Communication Congress (*c3) talks, AI security or tooling, or notable new open source project",
+                )?,
+                threshold: ConfidenceScore::new(0.70)?,
+            },
+            true,
+        )?;
+        let single = make_rule(
+            None,
+            "Fallback Mute",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("sports news")?,
+                threshold: ConfidenceScore::new(0.70)?,
+            },
+            true,
+        )?;
+        let scorer = Arc::new(CapturingScorer {
+            calls: AtomicUsize::new(0),
+            captured: std::sync::Mutex::new(Vec::new()),
+            // Highest score is clause index 1 ("Choas Communication Congress (*c3) talks").
+            scores: vec![0.12, 0.89, 0.30, 0.89, 0.05],
+        });
+        let engine =
+            TriageEngine::with_semantic_scorer(Arc::clone(&scorer) as Arc<dyn SemanticScorer>);
+
+        let decision = engine
+            .classify(
+                &[multi, single],
+                &TriageInput {
+                    feed_id,
+                    title: "40C3 news",
+                    plain_text: "Talks from Hamburg",
+                    author: None,
+                },
+            )
+            .await;
+
+        assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+        let captured = scorer
+            .captured
+            .lock()
+            .map_err(|_| "mutex poisoned")?
+            .clone();
+        assert_eq!(
+            captured,
+            vec![vec![
+                "Rust programming",
+                "Choas Communication Congress (*c3) talks",
+                "AI security or tooling",
+                "notable new open source project",
+                "sports news",
+            ]]
+        );
+        assert_eq!(decision.filter_state, FilterState::Highlighted);
+        assert_eq!(decision.relevance_score, Some(ConfidenceScore::new(0.89)?));
+        assert_eq!(
+            decision.filter_reason.as_deref(),
+            Some("Topic: Global Tier 2 — Choas Communication Congress (*c3) talks (89%)")
         );
         Ok(())
     }
