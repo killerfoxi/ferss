@@ -1,5 +1,9 @@
 //! Thin CLI entry point for `ferss`.
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod commands;
 mod config;
 

@@ -1,9 +1,10 @@
 //! High-level application service coordinating discovery, fetching, ingestion, and background polling.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -89,6 +90,38 @@ pub enum SubscribeError {
     Refresh(#[from] RefreshFeedError),
 }
 
+/// Status snapshot of an asynchronous background "Refresh all feeds" job.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RefreshJobStatus {
+    /// No background refresh has run since server startup.
+    #[default]
+    Idle,
+    /// A refresh-all job is currently executing.
+    Running {
+        /// Timestamp when the job started.
+        started_at: UnixMillis,
+    },
+    /// The most recent refresh-all job finished.
+    Completed {
+        /// Timestamp when the job completed.
+        finished_at: UnixMillis,
+        /// Total new entries inserted across all feeds.
+        entries_added: usize,
+        /// Number of feeds that failed to fetch or parse.
+        failed: usize,
+        /// Total number of feeds processed.
+        feeds_total: usize,
+    },
+    /// The most recent refresh-all job aborted with a fatal error.
+    Failed {
+        /// Timestamp when the job failed.
+        finished_at: UnixMillis,
+        /// Human-readable error message.
+        error: String,
+    },
+}
+
 /// Error returned when refreshing a single feed fails at the storage layer.
 ///
 /// Network, HTTP status, and feed-parse failures are captured inside
@@ -120,6 +153,9 @@ pub enum RefreshFeedError {
     /// Updating the feed URL on permanent redirect failed.
     #[error(transparent)]
     RedirectUpdate(#[from] UpdateFeedUrlError),
+    /// Blocking feed parse worker task panicked or was cancelled.
+    #[error("feed parse worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Error returned when listing feeds for a batch refresh fails.
@@ -160,6 +196,9 @@ pub enum FetchFullTextError {
     /// Persisting the extracted full text or refreshing Tantivy failed.
     #[error(transparent)]
     Save(#[from] SaveFullTextError),
+    /// Blocking Readability worker task panicked or was cancelled.
+    #[error("full-text extraction worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Error returned when reapplying triage rules to existing entries fails.
@@ -184,6 +223,7 @@ pub struct ReaderService {
     poller_config: PollerConfig,
     retention: RetentionPolicy,
     triage: Arc<TriageEngine>,
+    refresh_status: Mutex<RefreshJobStatus>,
 }
 
 impl ReaderService {
@@ -201,6 +241,7 @@ impl ReaderService {
             poller_config,
             retention,
             triage: Arc::new(TriageEngine::tier0_only()),
+            refresh_status: Mutex::new(RefreshJobStatus::Idle),
         }
     }
 
@@ -404,8 +445,14 @@ impl ReaderService {
         let redirected_to = self
             .apply_permanent_redirect(feed, fetched.permanent_redirect, now)
             .await?;
-        let canonical_url = redirected_to.as_ref().unwrap_or(&feed.feed_url);
-        let parsed = match parse_feed(&fetched.bytes, canonical_url, fetched.fetched_at) {
+        let canonical_url = redirected_to.as_ref().unwrap_or(&feed.feed_url).clone();
+        let fetched_bytes = fetched.bytes;
+        let fetched_at = fetched.fetched_at;
+        let parsed = tokio::task::spawn_blocking(move || {
+            parse_feed(&fetched_bytes, &canonical_url, fetched_at)
+        })
+        .await?;
+        let parsed = match parsed {
             Ok(parsed) => parsed,
             Err(err) => {
                 return self
@@ -423,45 +470,7 @@ impl ReaderService {
             )
             .await?;
 
-        let mut seen_in_payload = HashSet::with_capacity(parsed.entries.len());
-        let candidates: Vec<_> = parsed
-            .entries
-            .into_iter()
-            .map(|entry| entry.into_new_entry(feed.id))
-            .filter(|entry| seen_in_payload.insert(entry.entry_uid.clone()))
-            .collect();
-        let candidate_uids: Vec<_> = candidates
-            .iter()
-            .map(|entry| entry.entry_uid.clone())
-            .collect();
-        let already_seen = self.store.filter_seen_entry_uids(&candidate_uids).await?;
-        let unseen: Vec<_> = candidates
-            .into_iter()
-            .filter(|entry| !already_seen.contains(&entry.entry_uid))
-            .collect();
-
-        let inserted_ids = if unseen.is_empty() {
-            Vec::new()
-        } else {
-            let rules = self.store.list_triage_rules().await?;
-            let mut triaged_entries = Vec::with_capacity(unseen.len());
-            for new_entry in unseen {
-                let decision = self
-                    .triage
-                    .classify(
-                        &rules,
-                        &TriageInput {
-                            feed_id: new_entry.feed_id,
-                            title: &new_entry.title,
-                            plain_text: &new_entry.plain_text,
-                            author: new_entry.author.as_deref(),
-                        },
-                    )
-                    .await;
-                triaged_entries.push((new_entry, decision));
-            }
-            self.store.ingest_triaged_entries(&triaged_entries).await?
-        };
+        let inserted_ids = self.ingest_new_entries(feed.id, parsed.entries).await?;
         let entries_added = inserted_ids.len();
 
         let mut full_text_extracted = 0usize;
@@ -501,6 +510,51 @@ impl ReaderService {
                 redirected_to,
             },
         })
+    }
+
+    async fn ingest_new_entries(
+        &self,
+        feed_id: FeedId,
+        parsed_entries: Vec<crate::fetch::ParsedEntry>,
+    ) -> Result<Vec<EntryId>, RefreshFeedError> {
+        let mut seen_in_payload = HashSet::with_capacity(parsed_entries.len());
+        let candidates: Vec<_> = parsed_entries
+            .into_iter()
+            .map(|entry| entry.into_new_entry(feed_id))
+            .filter(|entry| seen_in_payload.insert(entry.entry_uid.clone()))
+            .collect();
+        let candidate_uids: Vec<_> = candidates
+            .iter()
+            .map(|entry| entry.entry_uid.clone())
+            .collect();
+        let already_seen = self.store.filter_seen_entry_uids(&candidate_uids).await?;
+        let unseen: Vec<_> = candidates
+            .into_iter()
+            .filter(|entry| !already_seen.contains(&entry.entry_uid))
+            .collect();
+
+        if unseen.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let rules = self.store.list_triage_rules().await?;
+        let mut triaged_entries = Vec::with_capacity(unseen.len());
+        for new_entry in unseen {
+            let decision = self
+                .triage
+                .classify(
+                    &rules,
+                    &TriageInput {
+                        feed_id: new_entry.feed_id,
+                        title: &new_entry.title,
+                        plain_text: &new_entry.plain_text,
+                        author: new_entry.author.as_deref(),
+                    },
+                )
+                .await;
+            triaged_entries.push((new_entry, decision));
+        }
+        Ok(self.store.ingest_triaged_entries(&triaged_entries).await?)
     }
 
     async fn apply_permanent_redirect(
@@ -544,6 +598,71 @@ impl ReaderService {
                 next_poll_at,
             },
         })
+    }
+
+    /// Returns the status of the latest asynchronous refresh-all job.
+    #[must_use]
+    pub fn refresh_status(&self) -> RefreshJobStatus {
+        self.refresh_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Starts refreshing all active feeds on a background Tokio task, returning immediately.
+    ///
+    /// If a refresh-all job is already running, returns its active status without spawning a
+    /// duplicate job.
+    #[must_use]
+    pub fn start_refresh_all(self: &Arc<Self>) -> RefreshJobStatus {
+        let mut guard = self
+            .refresh_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, RefreshJobStatus::Running { .. }) {
+            return guard.clone();
+        }
+        let running = RefreshJobStatus::Running {
+            started_at: UnixMillis::now(),
+        };
+        guard.clone_from(&running);
+        drop(guard);
+
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let next_status = match service.refresh_all_feeds().await {
+                Ok(outcomes) => {
+                    let feeds_total = outcomes.len();
+                    let (entries_added, failed) =
+                        outcomes
+                            .iter()
+                            .fold((0usize, 0usize), |(added, fail), o| match o.status {
+                                RefreshStatus::Updated { entries_added, .. } => {
+                                    (added.saturating_add(entries_added), fail)
+                                }
+                                RefreshStatus::NotModified { .. } => (added, fail),
+                                RefreshStatus::Failed { .. } => (added, fail.saturating_add(1)),
+                            });
+                    RefreshJobStatus::Completed {
+                        finished_at: UnixMillis::now(),
+                        entries_added,
+                        failed,
+                        feeds_total,
+                    }
+                }
+                Err(err) => RefreshJobStatus::Failed {
+                    finished_at: UnixMillis::now(),
+                    error: err.to_string(),
+                },
+            };
+            service.triage.maybe_unload_idle();
+            *service
+                .refresh_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = next_status;
+        });
+
+        running
     }
 
     /// Refreshes all active feeds using bounded concurrency.
@@ -634,7 +753,11 @@ impl ReaderService {
             .ok_or(FetchFullTextError::MissingUrl { entry_id })?;
 
         let page = self.client.fetch_html(&article_url).await?;
-        let extracted = extract_full_article(&page.body, &page.final_url)?;
+        let page_body = page.body;
+        let final_url = page.final_url;
+        let extracted =
+            tokio::task::spawn_blocking(move || extract_full_article(&page_body, &final_url))
+                .await??;
         self.store
             .save_full_text(
                 entry_id,

@@ -112,6 +112,9 @@ const V2_INDEX_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_entries_filter_state_published
     ON entries (filter_state, published_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_entries_feed_counts
+    ON entries (feed_id, is_read, fetched_at, filter_state);
+
 CREATE INDEX IF NOT EXISTS idx_triage_rules_active
     ON triage_rules (deleted_at, feed_id, created_at);
 ";

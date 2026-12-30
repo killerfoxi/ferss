@@ -285,7 +285,8 @@ impl From<RefreshFeedError> for WebError {
             | RefreshFeedError::LoadRules(_)
             | RefreshFeedError::Ingest(_)
             | RefreshFeedError::RecordPoll(_)
-            | RefreshFeedError::RedirectUpdate(_) => Self::internal(err.to_string()),
+            | RefreshFeedError::RedirectUpdate(_)
+            | RefreshFeedError::TaskJoin(_) => Self::internal(err.to_string()),
         }
     }
 }
@@ -353,9 +354,9 @@ impl From<FetchFullTextError> for WebError {
             FetchFullTextError::Fetch(_) | FetchFullTextError::Extract(_) => {
                 Self::bad_gateway(err.to_string())
             }
-            FetchFullTextError::Query(_) | FetchFullTextError::Save(_) => {
-                Self::internal(err.to_string())
-            }
+            FetchFullTextError::Query(_)
+            | FetchFullTextError::Save(_)
+            | FetchFullTextError::TaskJoin(_) => Self::internal(err.to_string()),
         }
     }
 }

@@ -37,8 +37,8 @@ pub use domain::{
     PurgeFeedStats, ReadFilter, ReadState, ReadingFont, ReapplyTriageStats, RetentionPolicy,
     RulePattern, SanitizedHtml, SearchHit, SearchQuery, SessionWatermark, SidebarSummary,
     SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType,
-    SyncEvent, SyncOp, TriageAction, TriageDecision, TriageMatcher, TriageRule, TriageRuleId,
-    TriageRuleUpdate, UiPreferences, UnixMillis, Username,
+    SyncEvent, SyncOp, TriageAction, TriageDecision, TriageEntryCandidate, TriageMatcher,
+    TriageRule, TriageRuleId, TriageRuleUpdate, UiPreferences, UnixMillis, Username,
 };
 pub use fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedFormat, FeedHttpClient, FeedHttpClientConfig,
@@ -48,7 +48,7 @@ pub use fetch::{
 pub use poller::{PollerConfig, compute_next_poll_at};
 pub use service::{
     FetchFullTextError, ReaderService, ReapplyTriageError, RefreshAllError, RefreshFeedError,
-    RefreshOutcome, RefreshStatus, SubscribeError, SubscribeOutcome,
+    RefreshJobStatus, RefreshOutcome, RefreshStatus, SubscribeError, SubscribeOutcome,
 };
 #[cfg(feature = "local-ml")]
 pub use triage::{

@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use ferss_core::{
     EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
-    FullTextMode, ReaderService, RefreshOutcome, RefreshStatus, SidebarSummary, StreamScope,
-    UiPreferences, UnixMillis,
+    FullTextMode, ReaderService, RefreshJobStatus, RefreshOutcome, RefreshStatus, SidebarSummary,
+    StreamScope, UiPreferences, UnixMillis,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -351,30 +351,43 @@ pub async fn refresh_feed(
     }))
 }
 
-/// Response body for `POST /api/refresh`.
+/// Response body for `POST /api/refresh` and `GET /api/refresh/status`.
 #[derive(Debug, Serialize)]
-pub struct RefreshAllResponse {
-    /// Per-feed refresh outcomes.
-    pub outcomes: Vec<RefreshOutcomeDto>,
-    /// Refreshed sidebar summary counts.
+pub struct RefreshStatusResponse {
+    /// Current state of the background refresh-all job.
+    pub status: RefreshJobStatus,
+    /// Latest sidebar summary counts.
     pub counts: SidebarSummary,
 }
 
-/// Triggers an immediate refresh of all active feeds (`POST /api/refresh`).
+/// Starts an asynchronous refresh of all active feeds (`POST /api/refresh`).
+///
+/// Returns `202 Accepted` immediately so clients never block waiting for upstream fetches or
+/// local ML triage. Poll `GET /api/refresh/status` for completion and updated counts.
 ///
 /// # Errors
-/// Returns [`ApiError`] if listing feeds or persisting poll outcomes fails.
+/// Returns [`ApiError`] if reading sidebar counts fails.
 pub async fn refresh_all(
     Extension(service): Extension<Arc<ReaderService>>,
-) -> Result<Json<RefreshAllResponse>, ApiError> {
-    let outcomes = service
-        .refresh_all_feeds()
-        .await?
-        .into_iter()
-        .map(RefreshOutcomeDto::from)
-        .collect();
+) -> Result<(StatusCode, Json<RefreshStatusResponse>), ApiError> {
+    let status = service.start_refresh_all();
     let counts = service.store().sidebar_summary().await?;
-    Ok(Json(RefreshAllResponse { outcomes, counts }))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RefreshStatusResponse { status, counts }),
+    ))
+}
+
+/// Reports the status of the latest asynchronous refresh-all job (`GET /api/refresh/status`).
+///
+/// # Errors
+/// Returns [`ApiError`] if reading sidebar counts fails.
+pub async fn refresh_status(
+    Extension(service): Extension<Arc<ReaderService>>,
+) -> Result<Json<RefreshStatusResponse>, ApiError> {
+    let status = service.refresh_status();
+    let counts = service.store().sidebar_summary().await?;
+    Ok(Json(RefreshStatusResponse { status, counts }))
 }
 
 /// Request body for `POST /api/folders` and `PATCH /api/folders/{id}`.

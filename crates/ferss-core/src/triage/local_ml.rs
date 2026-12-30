@@ -1,4 +1,4 @@
-//! Feature-gated embedded Tier 1 `candle` zero-shot NLI classifier (`ModernBERT` and `XLM-RoBERTa`).
+//! Feature-gated embedded Tier 1 `candle` zero-shot NLI classifier (`ModernBERT`, `XLM-RoBERTa`, and `DeBERTa-v2`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -9,6 +9,7 @@ use std::time::Instant;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_nn::ops::softmax_last_dim;
+use candle_transformers::models::debertav2::{self, DebertaV2SeqClassificationModel};
 use candle_transformers::models::modernbert::{self, ModernBertForSequenceClassification};
 use candle_transformers::models::xlm_roberta::{self, XLMRobertaForSequenceClassification};
 use thiserror::Error;
@@ -110,6 +111,10 @@ struct LabelIndices {
 enum SequenceClassifierModel {
     ModernBert(ModernBertForSequenceClassification),
     XlmRoberta(XLMRobertaForSequenceClassification),
+    DebertaV2 {
+        model: Box<DebertaV2SeqClassificationModel>,
+        uses_token_type_ids: bool,
+    },
 }
 
 struct CachedModel {
@@ -121,7 +126,7 @@ struct CachedModel {
     last_used: Instant,
 }
 
-/// Embedded `candle` zero-shot NLI scorer supporting `ModernBERT` and `XLM-RoBERTa`
+/// Embedded `candle` zero-shot NLI scorer supporting `ModernBERT`, `XLM-RoBERTa`, and `DeBERTa-v2`
 /// sequence-classification models with lazy load and idle RAM unloading.
 ///
 /// Model weights are memory-mapped via [`VarBuilder::from_mmaped_safetensors`] on the first
@@ -314,6 +319,57 @@ fn score_chunk_blocking(
     premise: &str,
     hypotheses: &[String],
 ) -> Result<Vec<Vec<f32>>, SemanticScoreError> {
+    let needs_type_ids = matches!(
+        cached.model,
+        SequenceClassifierModel::DebertaV2 {
+            uses_token_type_ids: true,
+            ..
+        }
+    );
+    let (input_ids, attention_mask, token_type_ids) =
+        encode_chunk_tensors(cached, device, premise, hypotheses, needs_type_ids)?;
+
+    match &cached.model {
+        SequenceClassifierModel::ModernBert(model) => {
+            // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1
+            // already applies softmax over the label dimension.
+            model
+                .forward(&input_ids, &attention_mask)
+                .map_err(|err| candle_err(&err))?
+                .to_vec2::<f32>()
+                .map_err(|err| candle_err(&err))
+        }
+        SequenceClassifierModel::XlmRoberta(model) => {
+            let (batch_size, seq_len) = input_ids.dims2().map_err(|err| candle_err(&err))?;
+            let zero_type_ids = Tensor::zeros((batch_size, seq_len), DType::U32, device)
+                .map_err(|err| candle_err(&err))?;
+            let logits = model
+                .forward(&input_ids, &attention_mask, &zero_type_ids)
+                .map_err(|err| candle_err(&err))?;
+            softmax_last_dim(&logits)
+                .map_err(|err| candle_err(&err))?
+                .to_vec2::<f32>()
+                .map_err(|err| candle_err(&err))
+        }
+        SequenceClassifierModel::DebertaV2 { model, .. } => {
+            let logits = model
+                .forward(&input_ids, token_type_ids, Some(attention_mask))
+                .map_err(|err| candle_err(&err))?;
+            softmax_last_dim(&logits)
+                .map_err(|err| candle_err(&err))?
+                .to_vec2::<f32>()
+                .map_err(|err| candle_err(&err))
+        }
+    }
+}
+
+fn encode_chunk_tensors(
+    cached: &CachedModel,
+    device: &Device,
+    premise: &str,
+    hypotheses: &[String],
+    needs_type_ids: bool,
+) -> Result<(Tensor, Tensor, Option<Tensor>), SemanticScoreError> {
     let pairs: Vec<(&str, &str)> = hypotheses
         .iter()
         .map(|hypothesis| (premise, hypothesis.as_str()))
@@ -345,6 +401,11 @@ fn score_chunk_blocking(
     let batch_size = encodings.len();
     let mut flat_ids = Vec::with_capacity(batch_size.saturating_mul(seq_len));
     let mut flat_mask = Vec::with_capacity(batch_size.saturating_mul(seq_len));
+    let mut flat_type_ids = if needs_type_ids {
+        Vec::with_capacity(batch_size.saturating_mul(seq_len))
+    } else {
+        Vec::new()
+    };
     for encoding in &encodings {
         if encoding.len() != seq_len {
             return Err(SemanticScoreError::Inference {
@@ -359,35 +420,27 @@ fn score_chunk_blocking(
             Some(mask) => flat_mask.extend(mask.iter().map(|&bit| u32::from(bit))),
             None => flat_mask.extend(std::iter::repeat_n(1_u32, seq_len)),
         }
+        if needs_type_ids {
+            match encoding.type_ids() {
+                Some(types) => flat_type_ids.extend(types.iter().map(|&t| u32::from(t))),
+                None => flat_type_ids.extend(std::iter::repeat_n(0_u32, seq_len)),
+            }
+        }
     }
 
     let input_ids = Tensor::from_vec(flat_ids, (batch_size, seq_len), device)
         .map_err(|err| candle_err(&err))?;
     let attention_mask = Tensor::from_vec(flat_mask, (batch_size, seq_len), device)
         .map_err(|err| candle_err(&err))?;
-
-    match &cached.model {
-        SequenceClassifierModel::ModernBert(model) => {
-            // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1
-            // already applies softmax over the label dimension.
-            model
-                .forward(&input_ids, &attention_mask)
-                .map_err(|err| candle_err(&err))?
-                .to_vec2::<f32>()
-                .map_err(|err| candle_err(&err))
-        }
-        SequenceClassifierModel::XlmRoberta(model) => {
-            let token_type_ids = Tensor::zeros((batch_size, seq_len), DType::U32, device)
-                .map_err(|err| candle_err(&err))?;
-            let logits = model
-                .forward(&input_ids, &attention_mask, &token_type_ids)
-                .map_err(|err| candle_err(&err))?;
-            softmax_last_dim(&logits)
-                .map_err(|err| candle_err(&err))?
-                .to_vec2::<f32>()
-                .map_err(|err| candle_err(&err))
-        }
-    }
+    let token_type_ids = if needs_type_ids {
+        Some(
+            Tensor::from_vec(flat_type_ids, (batch_size, seq_len), device)
+                .map_err(|err| candle_err(&err))?,
+        )
+    } else {
+        None
+    };
+    Ok((input_ids, attention_mask, token_type_ids))
 }
 
 fn load_cached_model(
@@ -430,11 +483,12 @@ fn load_cached_model(
 
     let (model, label_indices, max_seq_len, pad_token_id) = match meta.model_type.as_deref() {
         Some("xlm-roberta") => load_xlm_roberta_model(&config_bytes, meta.id2label.as_ref(), vb)?,
+        Some("deberta-v2") => load_deberta_v2_model(&config_bytes, meta.id2label.as_ref(), &vb)?,
         Some("modernbert") | None => load_modernbert_model(&config_bytes, meta, vb)?,
         Some(other) => {
             return Err(SemanticScoreError::Inference {
                 reason: format!(
-                    "unsupported local ML model_type '{other}' (expected 'modernbert' or 'xlm-roberta')"
+                    "unsupported local ML model_type '{other}' (expected 'modernbert', 'xlm-roberta', or 'deberta-v2')"
                 ),
             });
         }
@@ -451,6 +505,49 @@ fn load_cached_model(
 }
 
 type LoadedModelParts = (SequenceClassifierModel, LabelIndices, usize, u32);
+
+fn load_deberta_v2_model(
+    config_bytes: &[u8],
+    id2label: Option<&HashMap<String, String>>,
+    vb: &VarBuilder<'_>,
+) -> Result<LoadedModelParts, SemanticScoreError> {
+    let cfg: debertav2::Config =
+        serde_json::from_slice(config_bytes).map_err(|err| SemanticScoreError::Inference {
+            reason: format!("invalid DeBERTa-v2 config.json: {err}"),
+        })?;
+    let id2label = id2label.ok_or_else(|| SemanticScoreError::Inference {
+        reason: "DeBERTa-v2 config.json is missing classifier id2label metadata".to_owned(),
+    })?;
+    let label_indices = resolve_label_indices(id2label)?;
+    let id2label_override = if cfg.id2label.is_none() {
+        let mut parsed = HashMap::with_capacity(id2label.len());
+        for (raw_id, label) in id2label {
+            let idx = raw_id
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| SemanticScoreError::Inference {
+                    reason: format!("non-integer id2label key '{raw_id}'"),
+                })?;
+            parsed.insert(idx, label.clone());
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    let loaded = DebertaV2SeqClassificationModel::load(vb.pp("deberta"), &cfg, id2label_override)
+        .map_err(|err| candle_err(&err))?;
+    let pad_token_id = u32::try_from(cfg.pad_token_id.unwrap_or(0)).unwrap_or(0);
+    let max_seq_len = cfg.max_position_embeddings.min(MAX_SEQUENCE_TOKENS);
+    Ok((
+        SequenceClassifierModel::DebertaV2 {
+            model: Box::new(loaded),
+            uses_token_type_ids: cfg.type_vocab_size > 0,
+        },
+        label_indices,
+        max_seq_len,
+        pad_token_id,
+    ))
+}
 
 fn load_xlm_roberta_model(
     config_bytes: &[u8],
@@ -1088,6 +1185,175 @@ mod tests {
             .score_criteria("Rust systems programming", &clauses)
             .await?;
         assert_eq!(predictions.len(), clauses.len());
+        for score in predictions {
+            assert!((score.value() - 0.8808).abs() < 0.02);
+        }
+        Ok(())
+    }
+
+    fn write_synthetic_deberta_v2(dir: &Path) -> Result<ModelId, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(dir)?;
+        let model_id = ModelId::parse("test-org/synth-deberta-v2")?;
+        let vocab_size = 64_usize;
+        let hidden_size = 16_usize;
+        let intermediate_size = 32_usize;
+        let max_position_embeddings = 64_usize;
+        let config_json = serde_json::json!({
+            "model_type": "deberta-v2",
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": intermediate_size,
+            "hidden_act": "gelu",
+            "hidden_dropout_prob": 0.0,
+            "attention_probs_dropout_prob": 0.0,
+            "max_position_embeddings": max_position_embeddings,
+            "type_vocab_size": 0,
+            "initializer_range": 0.02,
+            "layer_norm_eps": 1e-7,
+            "relative_attention": true,
+            "max_relative_positions": -1,
+            "pad_token_id": 0,
+            "position_biased_input": false,
+            "pos_att_type": ["p2c", "c2p"],
+            "position_buckets": 16,
+            "share_att_key": true,
+            "norm_rel_ebd": "layer_norm",
+            "pooler_hidden_size": hidden_size,
+            "pooler_dropout": 0.0,
+            "pooler_hidden_act": "gelu",
+            "id2label": {"0": "entailment", "1": "neutral", "2": "contradiction"}
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(&config_json)?)?;
+        write_synthetic_tokenizer(&dir.join("tokenizer.json"))?;
+        write_synthetic_deberta_v2_weights(
+            &dir.join("model.safetensors"),
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+        )?;
+        Ok(model_id)
+    }
+
+    fn write_synthetic_deberta_v2_weights(
+        path: &Path,
+        vocab_size: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+    ) -> Result<(), candle_core::Error> {
+        let dev = Device::Cpu;
+        let ones_h = Tensor::ones((hidden_size,), DType::F32, &dev)?;
+        let zeros_h = Tensor::zeros((hidden_size,), DType::F32, &dev)?;
+        let zeros_i = Tensor::zeros((intermediate_size,), DType::F32, &dev)?;
+        let p = "deberta.encoder.layer.0";
+        let tensors = HashMap::from([
+            (
+                "deberta.embeddings.word_embeddings.weight".to_owned(),
+                Tensor::zeros((vocab_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                "deberta.embeddings.LayerNorm.weight".to_owned(),
+                ones_h.clone(),
+            ),
+            (
+                "deberta.embeddings.LayerNorm.bias".to_owned(),
+                zeros_h.clone(),
+            ),
+            (
+                "deberta.encoder.rel_embeddings.weight".to_owned(),
+                Tensor::zeros((32, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                "deberta.encoder.LayerNorm.weight".to_owned(),
+                ones_h.clone(),
+            ),
+            ("deberta.encoder.LayerNorm.bias".to_owned(), zeros_h.clone()),
+            (
+                format!("{p}.attention.self.query_proj.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                format!("{p}.attention.self.query_proj.bias"),
+                zeros_h.clone(),
+            ),
+            (
+                format!("{p}.attention.self.key_proj.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.self.key_proj.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.self.value_proj.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (
+                format!("{p}.attention.self.value_proj.bias"),
+                zeros_h.clone(),
+            ),
+            (
+                format!("{p}.attention.output.dense.weight"),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.attention.output.dense.bias"), zeros_h.clone()),
+            (
+                format!("{p}.attention.output.LayerNorm.weight"),
+                ones_h.clone(),
+            ),
+            (
+                format!("{p}.attention.output.LayerNorm.bias"),
+                zeros_h.clone(),
+            ),
+            (
+                format!("{p}.intermediate.dense.weight"),
+                Tensor::zeros((intermediate_size, hidden_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.intermediate.dense.bias"), zeros_i),
+            (
+                format!("{p}.output.dense.weight"),
+                Tensor::zeros((hidden_size, intermediate_size), DType::F32, &dev)?,
+            ),
+            (format!("{p}.output.dense.bias"), zeros_h.clone()),
+            (format!("{p}.output.LayerNorm.weight"), ones_h),
+            (format!("{p}.output.LayerNorm.bias"), zeros_h.clone()),
+            (
+                "pooler.dense.weight".to_owned(),
+                Tensor::zeros((hidden_size, hidden_size), DType::F32, &dev)?,
+            ),
+            ("pooler.dense.bias".to_owned(), zeros_h),
+            (
+                "classifier.weight".to_owned(),
+                Tensor::zeros((3, hidden_size), DType::F32, &dev)?,
+            ),
+            // Bias [2.0, 5.0, 0.0] -> normalized P(ent)/(P(ent)+P(con)) = exp(2)/(exp(2)+exp(0)) ≈ 0.8808.
+            (
+                "classifier.bias".to_owned(),
+                Tensor::from_slice(&[2.0_f32, 5.0_f32, 0.0_f32], (3,), &dev)?,
+            ),
+        ]);
+        candle_core::safetensors::save(&tensors, path)
+    }
+
+    #[tokio::test]
+    async fn deberta_v2_loads_and_scores_three_class_nli_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let model_dir = temp.path().join("synth-deberta");
+        let model_id = write_synthetic_deberta_v2(&model_dir)?;
+
+        let scorer = ModernBertNliScorer::new(LocalMlConfig {
+            model: model_id,
+            model_dir,
+            device: LocalDevicePreference::Cpu,
+            idle_unload: None,
+        })?;
+        let predictions = scorer
+            .score_criteria(
+                "40C3 Nachrichten aus Hamburg",
+                &["Chaos Communication Congress", "sports"],
+            )
+            .await?;
+        assert!(scorer.is_loaded());
+        assert_eq!(predictions.len(), 2);
         for score in predictions {
             assert!((score.value() - 0.8808).abs() < 0.02);
         }

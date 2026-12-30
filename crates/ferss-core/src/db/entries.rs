@@ -10,7 +10,7 @@ use turso::{Connection, Value, params_from_iter};
 use crate::domain::{
     EntryId, EntryUid, FeedId, FilterState, NewEntry, PruneStats, ReadFilter, RetentionPolicy,
     SanitizedHtml, SearchHit, SearchQuery, SortOrder, StreamEntry, StreamQuery, StreamScope,
-    SyncEntityType, SyncOp, TriageDecision, UnixMillis,
+    SyncEntityType, SyncOp, TriageDecision, TriageEntryCandidate, UnixMillis,
 };
 use crate::search::{
     DeleteEntriesError, IndexEntriesError, OwnedSearchDocument, QuerySearchIndexError,
@@ -289,8 +289,8 @@ impl Store {
         Ok(inserted_ids)
     }
 
-    /// Loads recent entries from active feeds (optionally filtered to one feed) for triage rule
-    /// re-evaluation.
+    /// Loads lightweight entry projections from active feeds (optionally filtered to one feed)
+    /// for triage rule re-evaluation without fetching HTML body columns.
     ///
     /// # Errors
     /// Returns [`QueryStreamError`] if querying or decoding fails.
@@ -298,9 +298,8 @@ impl Store {
         &self,
         feed_id: Option<FeedId>,
         limit: u32,
-    ) -> Result<Vec<StreamEntry>, QueryStreamError> {
+    ) -> Result<Vec<TriageEntryCandidate>, QueryStreamError> {
         let conn = self.conn.lock().await;
-        let last_visit_at = read_meta_millis(&conn, "last_visit_at").await?;
         let (feed_clause, params) = feed_id.map_or_else(
             || ("", vec![Value::Integer(i64::from(limit))]),
             |fid| {
@@ -314,18 +313,28 @@ impl Store {
             },
         );
         let sql = format!(
-            "SELECT {} FROM entries e
+            "SELECT e.id, e.feed_id, e.title, e.plain_text, e.author, e.filter_state
+             FROM entries e
              JOIN feeds f ON f.id = e.feed_id
              WHERE f.deleted_at IS NULL {feed_clause}
              ORDER BY e.published_at DESC, e.fetched_at DESC, e.id DESC
-             LIMIT ?",
-            rows::STREAM_ENTRY_COLUMNS
+             LIMIT ?"
         );
         let mut results = conn.query(&sql, params_from_iter(params)).await?;
         drop(conn);
         let mut entries = Vec::new();
         while let Some(row) = results.next().await? {
-            entries.push(rows::decode_stream_entry(&row, last_visit_at)?);
+            let filter_state = rows::text(&row, 5, "entries.filter_state")?
+                .parse::<FilterState>()
+                .map_err(RowDecodeError::from)?;
+            entries.push(TriageEntryCandidate {
+                id: rows::parse_id::<EntryId>(&row, 0, "entries.id")?,
+                feed_id: rows::parse_id::<FeedId>(&row, 1, "entries.feed_id")?,
+                title: rows::text(&row, 2, "entries.title")?,
+                plain_text: rows::text(&row, 3, "entries.plain_text")?,
+                author: rows::opt_text(&row, 4, "entries.author")?,
+                filter_state,
+            });
         }
         Ok(entries)
     }
@@ -585,12 +594,18 @@ impl Store {
         }
 
         let now_ms = now.as_millis();
-        for entry_id in &affected {
-            tx.execute(
-                "UPDATE entries SET is_read = 1, read_at = ?1, updated_at = ?1 WHERE id = ?2",
-                (now_ms, entry_id.to_string()),
-            )
-            .await?;
+        for chunk in affected.chunks(100) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "UPDATE entries SET is_read = 1, read_at = ?, updated_at = ? WHERE id IN ({placeholders})"
+            );
+            let mut update_params = Vec::with_capacity(chunk.len() + 2);
+            update_params.push(Value::Integer(now_ms));
+            update_params.push(Value::Integer(now_ms));
+            update_params.extend(chunk.iter().map(|id| Value::Text(id.to_string())));
+            tx.execute(&sql, params_from_iter(update_params)).await?;
         }
 
         let hlc = self.next_hlc(now);

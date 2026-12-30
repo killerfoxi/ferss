@@ -30,6 +30,7 @@ pub use triage::{
     MAX_RULE_PATTERN_CHARS, MatchField, ModelId, NewTriageRule, ParseFilterStateError,
     ParseLocalDevicePreferenceError, ParseMatchFieldError, ParseModelIdError,
     ParseRegexPatternError, ParseRulePatternError, ParseTriageActionError, ReapplyTriageStats,
-    RulePattern, TriageAction, TriageDecision, TriageMatcher, TriageRule, TriageRuleUpdate,
+    RulePattern, TriageAction, TriageDecision, TriageEntryCandidate, TriageMatcher, TriageRule,
+    TriageRuleUpdate,
 };
 pub use urls::{ArticleUrl, FeedUrl, ParseUrlError};

@@ -1,6 +1,7 @@
 //! Strict allowlist HTML sanitization, tracking-pixel stripping, and plain-text extraction.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use ammonia::{Builder, UrlRelative};
 use scraper::{ElementRef, Html, Node};
@@ -97,6 +98,41 @@ const TRACKING_HOST_SUFFIXES: &[&str] = &[
     "scorecardresearch.com",
 ];
 
+struct SanitizerConfig {
+    tags: HashSet<&'static str>,
+    clean_content_tags: HashSet<&'static str>,
+    tag_attributes: HashMap<&'static str, HashSet<&'static str>>,
+    url_schemes: HashSet<&'static str>,
+    pass_through_builder: Builder<'static>,
+}
+
+static SANITIZER_CONFIG: LazyLock<SanitizerConfig> = LazyLock::new(|| {
+    let tags: HashSet<&'static str> = ALLOWED_TAGS.iter().copied().collect();
+    let clean_content_tags: HashSet<&'static str> = CLEAN_CONTENT_TAGS.iter().copied().collect();
+    let tag_attributes = allowed_tag_attributes();
+    let url_schemes: HashSet<&'static str> = ALLOWED_SCHEMES.iter().copied().collect();
+
+    let mut pass_through_builder = Builder::new();
+    pass_through_builder
+        .tags(tags.clone())
+        .clean_content_tags(clean_content_tags.clone())
+        .tag_attributes(tag_attributes.clone())
+        .url_schemes(url_schemes.clone())
+        .link_rel(Some("noopener noreferrer"))
+        .set_tag_attribute_value("a", "target", "_blank")
+        .set_tag_attribute_value("img", "loading", "lazy")
+        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
+        .url_relative(UrlRelative::PassThrough);
+
+    SanitizerConfig {
+        tags,
+        clean_content_tags,
+        tag_attributes,
+        url_schemes,
+        pass_through_builder,
+    }
+});
+
 /// Sanitizes untrusted feed or extracted article HTML using a strict allowlist.
 ///
 /// Strips executable and active elements (`<script>`, `<style>`, `<form>`, `<input>`,
@@ -108,28 +144,25 @@ const TRACKING_HOST_SUFFIXES: &[&str] = &[
 /// `loading="lazy"` and `referrerpolicy="no-referrer"` on `<img>`.
 #[must_use]
 pub fn sanitize_html(raw_html: &str, base_url: Option<&ArticleUrl>) -> SanitizedHtml {
-    let mut builder = Builder::new();
-    let tags: HashSet<&'static str> = ALLOWED_TAGS.iter().copied().collect();
-    let clean_content: HashSet<&'static str> = CLEAN_CONTENT_TAGS.iter().copied().collect();
-    let schemes: HashSet<&'static str> = ALLOWED_SCHEMES.iter().copied().collect();
+    let config = &*SANITIZER_CONFIG;
+    let cleaned = base_url.map_or_else(
+        || config.pass_through_builder.clean(raw_html).to_string(),
+        |base| {
+            let mut builder = Builder::new();
+            builder
+                .tags(config.tags.clone())
+                .clean_content_tags(config.clean_content_tags.clone())
+                .tag_attributes(config.tag_attributes.clone())
+                .url_schemes(config.url_schemes.clone())
+                .link_rel(Some("noopener noreferrer"))
+                .set_tag_attribute_value("a", "target", "_blank")
+                .set_tag_attribute_value("img", "loading", "lazy")
+                .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
+                .url_relative(UrlRelative::RewriteWithBase(base.as_url().clone()));
+            builder.clean(raw_html).to_string()
+        },
+    );
 
-    builder
-        .tags(tags)
-        .clean_content_tags(clean_content)
-        .tag_attributes(allowed_tag_attributes())
-        .url_schemes(schemes)
-        .link_rel(Some("noopener noreferrer"))
-        .set_tag_attribute_value("a", "target", "_blank")
-        .set_tag_attribute_value("img", "loading", "lazy")
-        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer");
-
-    if let Some(base) = base_url {
-        builder.url_relative(UrlRelative::RewriteWithBase(base.as_url().clone()));
-    } else {
-        builder.url_relative(UrlRelative::PassThrough);
-    }
-
-    let cleaned = builder.clean(raw_html).to_string();
     let without_trackers = strip_tracking_pixels(&cleaned);
     SanitizedHtml::from_sanitized(without_trackers)
 }
@@ -285,7 +318,14 @@ fn collect_text_with_breaks(elem: ElementRef<'_>, out: &mut String) {
 }
 
 pub fn normalize_whitespace(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]

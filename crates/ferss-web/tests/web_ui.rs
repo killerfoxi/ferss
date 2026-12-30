@@ -1648,3 +1648,39 @@ async fn full_text_mode_api_validation_and_stream_data_attribute() {
         );
     }
 }
+
+#[tokio::test]
+async fn async_refresh_returns_202_and_status_endpoint_reports_completion() {
+    let state = test_state(20).await;
+    let app = router(state);
+
+    let (status, _, initial_body) =
+        send(app.clone(), Method::GET, "/api/refresh/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial = parse_json(&initial_body);
+    assert_eq!(initial["status"]["state"], "idle");
+    assert!(initial["counts"].is_object());
+
+    let (status, _, start_body) = send(app.clone(), Method::POST, "/api/refresh", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let started = parse_json(&start_body);
+    assert_eq!(started["status"]["state"], "running");
+    assert!(started["counts"].is_object());
+
+    let mut finished = false;
+    for _ in 0..40 {
+        let (status, _, poll_body) =
+            send(app.clone(), Method::GET, "/api/refresh/status", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let polled = parse_json(&poll_body);
+        if polled["status"]["state"] == "completed" {
+            assert_eq!(polled["status"]["feeds_total"], 0);
+            assert_eq!(polled["status"]["entries_added"], 0);
+            assert_eq!(polled["status"]["failed"], 0);
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(finished, "async refresh should transition to completed");
+}

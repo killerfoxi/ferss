@@ -9,7 +9,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::ids::{FeedId, TriageRuleId};
+use super::ids::{EntryId, FeedId, TriageRuleId};
 use super::time::UnixMillis;
 
 /// Maximum allowed character count for a triage rule name, keyword, or semantic criterion.
@@ -575,6 +575,25 @@ impl TriageDecision {
             filter_reason: None,
         }
     }
+}
+
+/// Lightweight projection of an entry used when reapplying triage rules.
+///
+/// Omits heavy HTML columns (`summary_html`, `content_html`, `full_text_html`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageEntryCandidate {
+    /// Entry identifier.
+    pub id: EntryId,
+    /// Parent feed identifier.
+    pub feed_id: FeedId,
+    /// Plain-text entry title.
+    pub title: String,
+    /// Stripped plain-text body.
+    pub plain_text: String,
+    /// Optional author name(s).
+    pub author: Option<String>,
+    /// Current persisted filter state (used to count cleared entries).
+    pub filter_state: FilterState,
 }
 
 /// Summary counts returned after reapplying triage rules across existing entries.

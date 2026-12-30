@@ -201,6 +201,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/feeds/{id}", delete(routes::api::delete_feed))
         .route("/api/feeds/{id}/refresh", post(routes::api::refresh_feed))
         .route("/api/refresh", post(routes::api::refresh_all))
+        .route("/api/refresh/status", get(routes::api::refresh_status))
         .route("/api/folders", post(routes::api::create_folder))
         .route("/api/folders/reorder", post(routes::api::reorder_folders))
         .route("/api/folders/{id}", patch(routes::api::rename_folder))

@@ -7,6 +7,8 @@
   const THEME_KEY = "ferss-theme";
   const SIDEBAR_KEY = "ferss-sidebar-collapsed";
   const UNREAD_ONLY_KEY = "ferss-sidebar-unread-only";
+  const REFRESH_PENDING_KEY = "ferss-refresh-pending";
+  const REFRESH_POLL_MS = 1500;
   const MOBILE_QUERY = window.matchMedia("(max-width: 800px)");
 
   const READING_LINE_PX = 80;
@@ -814,30 +816,107 @@
     }
   }
 
-  async function refreshAll(triggerBtn) {
-    const prevText = triggerBtn?.textContent;
-    if (triggerBtn) {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = "Refreshing…";
+  let refreshPollTimer = 0;
+
+  function setRefreshButtonsBusy(busy) {
+    for (const id of ["btn-refresh", "btn-refresh-all"]) {
+      const btn = qs(`#${id}`);
+      if (!btn) continue;
+      if (busy) {
+        if (!btn.dataset.idleLabel) {
+          btn.dataset.idleLabel = btn.textContent || "↻ Refresh";
+        }
+        btn.disabled = true;
+        btn.textContent = "Refreshing…";
+      } else {
+        btn.disabled = false;
+        if (btn.dataset.idleLabel) {
+          btn.textContent = btn.dataset.idleLabel;
+          delete btn.dataset.idleLabel;
+        }
+      }
+    }
+  }
+
+  function clearRefreshPending() {
+    if (refreshPollTimer) {
+      window.clearTimeout(refreshPollTimer);
+      refreshPollTimer = 0;
     }
     try {
-      const res = await api("/api/refresh", { method: "POST" });
-      applyCounts(res.counts);
-      const added = (res.outcomes || []).reduce((sum, o) => sum + (o.entries_added || 0), 0);
-      const failed = (res.outcomes || []).filter((o) => o.status === "failed").length;
-      const suffix = failed > 0 ? ` (${failed} failed)` : "";
-      toast(added > 0 ? `Fetched ${added} new entries${suffix}` : `All feeds up to date${suffix}`);
-      if (added > 0) {
-        await flushPendingReads();
-        window.location.reload();
+      sessionStorage.removeItem(REFRESH_PENDING_KEY);
+    } catch (_) {}
+    setRefreshButtonsBusy(false);
+  }
+
+  function scheduleRefreshPoll() {
+    if (refreshPollTimer) return;
+    refreshPollTimer = window.setTimeout(pollRefreshStatus, REFRESH_POLL_MS);
+  }
+
+  async function pollRefreshStatus() {
+    refreshPollTimer = 0;
+    try {
+      const res = await api("/api/refresh/status");
+      if (res?.counts) applyCounts(res.counts);
+      const status = res?.status || {};
+      if (status.state === "running") {
+        setRefreshButtonsBusy(true);
+        scheduleRefreshPoll();
+        return;
+      }
+      clearRefreshPending();
+      if (status.state === "completed") {
+        const added = Number(status.entries_added) || 0;
+        const failed = Number(status.failed) || 0;
+        const suffix = failed > 0 ? ` (${failed} failed)` : "";
+        if (added > 0) {
+          toast(
+            `Fetched ${added} new ${added === 1 ? "entry" : "entries"}${suffix}`,
+            {
+              actionLabel: "Reload",
+              duration: 8000,
+              onAction: () => {
+                flushPendingReads({ keepalive: true });
+                window.location.reload();
+              },
+            }
+          );
+        } else {
+          toast(`All feeds up to date${suffix}`);
+        }
+      } else if (status.state === "failed") {
+        toast(`Refresh failed: ${status.error || "unknown error"}`, { type: "error" });
       }
     } catch (err) {
+      clearRefreshPending();
       toast(err.message, { type: "error" });
-    } finally {
-      if (triggerBtn) {
-        triggerBtn.disabled = false;
-        if (prevText !== undefined) triggerBtn.textContent = prevText;
-      }
+    }
+  }
+
+  function initRefreshStatusPolling() {
+    let pending = false;
+    try {
+      pending = sessionStorage.getItem(REFRESH_PENDING_KEY) === "1";
+    } catch (_) {}
+    if (pending) {
+      setRefreshButtonsBusy(true);
+      pollRefreshStatus();
+    }
+  }
+
+  async function refreshAll() {
+    setRefreshButtonsBusy(true);
+    try {
+      const res = await api("/api/refresh", { method: "POST" });
+      if (res?.counts) applyCounts(res.counts);
+      try {
+        sessionStorage.setItem(REFRESH_PENDING_KEY, "1");
+      } catch (_) {}
+      scheduleRefreshPoll();
+    } catch (err) {
+      clearRefreshPending();
+      toast(err.message, { type: "error" });
     }
   }
 
@@ -3208,4 +3287,5 @@
   initDelegatedInteractions();
   initScrollTracking();
   initInfiniteScroll();
+  initRefreshStatusPolling();
 })();
