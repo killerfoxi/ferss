@@ -1156,7 +1156,7 @@
     if (feedId) {
       await refreshFeed(feedId, btn);
     } else {
-      await refreshAll(btn);
+      await refreshAll();
     }
   }
 
@@ -2203,7 +2203,7 @@
     qs("#btn-sidebar-unread-only")?.addEventListener("click", toggleUnreadOnlySidebar);
     qs("#btn-help")?.addEventListener("click", () => openModal("help-modal"));
     qs("#btn-refresh")?.addEventListener("click", (e) => refreshCurrent(e.currentTarget));
-    qs("#btn-refresh-all")?.addEventListener("click", (e) => refreshAll(e.currentTarget));
+    qs("#btn-refresh-all")?.addEventListener("click", () => refreshAll());
     qs("#btn-mark-all-read")?.addEventListener("click", markAllRead);
     qs("#btn-load-more")?.addEventListener("click", (e) => loadMoreEntries(e.currentTarget));
 

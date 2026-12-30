@@ -106,23 +106,38 @@ struct SanitizerConfig {
     pass_through_builder: Builder<'static>,
 }
 
+fn base_sanitizer_builder(
+    tags: HashSet<&'static str>,
+    clean_content_tags: HashSet<&'static str>,
+    tag_attributes: HashMap<&'static str, HashSet<&'static str>>,
+    url_schemes: HashSet<&'static str>,
+) -> Builder<'static> {
+    let mut builder = Builder::new();
+    builder
+        .tags(tags)
+        .clean_content_tags(clean_content_tags)
+        .tag_attributes(tag_attributes)
+        .url_schemes(url_schemes)
+        .link_rel(Some("noopener noreferrer"))
+        .set_tag_attribute_value("a", "target", "_blank")
+        .set_tag_attribute_value("img", "loading", "lazy")
+        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer");
+    builder
+}
+
 static SANITIZER_CONFIG: LazyLock<SanitizerConfig> = LazyLock::new(|| {
     let tags: HashSet<&'static str> = ALLOWED_TAGS.iter().copied().collect();
     let clean_content_tags: HashSet<&'static str> = CLEAN_CONTENT_TAGS.iter().copied().collect();
     let tag_attributes = allowed_tag_attributes();
     let url_schemes: HashSet<&'static str> = ALLOWED_SCHEMES.iter().copied().collect();
 
-    let mut pass_through_builder = Builder::new();
-    pass_through_builder
-        .tags(tags.clone())
-        .clean_content_tags(clean_content_tags.clone())
-        .tag_attributes(tag_attributes.clone())
-        .url_schemes(url_schemes.clone())
-        .link_rel(Some("noopener noreferrer"))
-        .set_tag_attribute_value("a", "target", "_blank")
-        .set_tag_attribute_value("img", "loading", "lazy")
-        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
-        .url_relative(UrlRelative::PassThrough);
+    let mut pass_through_builder = base_sanitizer_builder(
+        tags.clone(),
+        clean_content_tags.clone(),
+        tag_attributes.clone(),
+        url_schemes.clone(),
+    );
+    pass_through_builder.url_relative(UrlRelative::PassThrough);
 
     SanitizerConfig {
         tags,
@@ -148,17 +163,13 @@ pub fn sanitize_html(raw_html: &str, base_url: Option<&ArticleUrl>) -> Sanitized
     let cleaned = base_url.map_or_else(
         || config.pass_through_builder.clean(raw_html).to_string(),
         |base| {
-            let mut builder = Builder::new();
-            builder
-                .tags(config.tags.clone())
-                .clean_content_tags(config.clean_content_tags.clone())
-                .tag_attributes(config.tag_attributes.clone())
-                .url_schemes(config.url_schemes.clone())
-                .link_rel(Some("noopener noreferrer"))
-                .set_tag_attribute_value("a", "target", "_blank")
-                .set_tag_attribute_value("img", "loading", "lazy")
-                .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
-                .url_relative(UrlRelative::RewriteWithBase(base.as_url().clone()));
+            let mut builder = base_sanitizer_builder(
+                config.tags.clone(),
+                config.clean_content_tags.clone(),
+                config.tag_attributes.clone(),
+                config.url_schemes.clone(),
+            );
+            builder.url_relative(UrlRelative::RewriteWithBase(base.as_url().clone()));
             builder.clean(raw_html).to_string()
         },
     );

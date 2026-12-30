@@ -107,11 +107,14 @@ fn render_engine_status(status: &ClassifierStatus) -> Html {
             "Disabled",
             "Local semantic classification is off. Configure [triage.local] in config.toml and build with --features local-ml.".to_owned(),
         ),
-        ClassifierStatus::Unavailable { reason } => (
-            "status-pill-warn",
-            "Unavailable",
-            format!("{reason} (run `ferss models pull` to download weights)"),
-        ),
+        ClassifierStatus::Unavailable { reason } => {
+            let detail = if reason.contains("ferss models pull") {
+                reason.clone()
+            } else {
+                format!("{reason} (run `ferss models pull` to download weights)")
+            };
+            ("status-pill-warn", "Unavailable", detail)
+        }
         ClassifierStatus::LocalCpu { model } => (
             "status-pill-ok",
             "Active (CPU)",

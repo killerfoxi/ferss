@@ -168,8 +168,8 @@ impl Store {
                 .map(|uid| Value::Text(uid.as_str().to_owned()))
                 .collect();
 
-            for sql in [&entries_sql, &tombstone_sql] {
-                let mut rows = conn.query(sql, params_from_iter(params.clone())).await?;
+            for (sql, query_params) in [(&entries_sql, params.clone()), (&tombstone_sql, params)] {
+                let mut rows = conn.query(sql, params_from_iter(query_params)).await?;
                 while let Some(row) = rows.next().await? {
                     let raw = rows::text(&row, 0, "entry_uid")?;
                     let parsed = raw.parse::<EntryUid>().map_err(|source| {

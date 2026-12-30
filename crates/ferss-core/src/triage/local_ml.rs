@@ -481,7 +481,7 @@ fn load_cached_model(
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], DType::F32, device) }
         .map_err(|err| candle_err(&err))?;
 
-    let (model, label_indices, max_seq_len, pad_token_id) = match meta.model_type.as_deref() {
+    let parts = match meta.model_type.as_deref() {
         Some("xlm-roberta") => load_xlm_roberta_model(&config_bytes, meta.id2label.as_ref(), vb)?,
         Some("deberta-v2") => load_deberta_v2_model(&config_bytes, meta.id2label.as_ref(), &vb)?,
         Some("modernbert") | None => load_modernbert_model(&config_bytes, meta, vb)?,
@@ -495,16 +495,21 @@ fn load_cached_model(
     };
 
     Ok(CachedModel {
-        model,
+        model: parts.model,
         tokenizer,
-        label_indices,
-        max_seq_len,
-        pad_token_id,
+        label_indices: parts.labels,
+        max_seq_len: parts.max_seq_len,
+        pad_token_id: parts.pad_token_id,
         last_used: Instant::now(),
     })
 }
 
-type LoadedModelParts = (SequenceClassifierModel, LabelIndices, usize, u32);
+struct LoadedModelParts {
+    model: SequenceClassifierModel,
+    labels: LabelIndices,
+    max_seq_len: usize,
+    pad_token_id: u32,
+}
 
 fn load_deberta_v2_model(
     config_bytes: &[u8],
@@ -538,15 +543,15 @@ fn load_deberta_v2_model(
         .map_err(|err| candle_err(&err))?;
     let pad_token_id = u32::try_from(cfg.pad_token_id.unwrap_or(0)).unwrap_or(0);
     let max_seq_len = cfg.max_position_embeddings.min(MAX_SEQUENCE_TOKENS);
-    Ok((
-        SequenceClassifierModel::DebertaV2 {
+    Ok(LoadedModelParts {
+        model: SequenceClassifierModel::DebertaV2 {
             model: Box::new(loaded),
             uses_token_type_ids: cfg.type_vocab_size > 0,
         },
-        label_indices,
+        labels: label_indices,
         max_seq_len,
         pad_token_id,
-    ))
+    })
 }
 
 fn load_xlm_roberta_model(
@@ -571,12 +576,12 @@ fn load_xlm_roberta_model(
         .min(MAX_SEQUENCE_TOKENS);
     let loaded = XLMRobertaForSequenceClassification::new(label_indices.num_labels, &cfg, vb)
         .map_err(|err| candle_err(&err))?;
-    Ok((
-        SequenceClassifierModel::XlmRoberta(loaded),
-        label_indices,
+    Ok(LoadedModelParts {
+        model: SequenceClassifierModel::XlmRoberta(loaded),
+        labels: label_indices,
         max_seq_len,
-        cfg.pad_token_id,
-    ))
+        pad_token_id: cfg.pad_token_id,
+    })
 }
 
 fn load_modernbert_model(
@@ -612,12 +617,12 @@ fn load_modernbert_model(
     let max_seq_len = cfg.max_position_embeddings.min(MAX_SEQUENCE_TOKENS);
     let loaded =
         ModernBertForSequenceClassification::load(vb, &cfg).map_err(|err| candle_err(&err))?;
-    Ok((
-        SequenceClassifierModel::ModernBert(loaded),
-        label_indices,
+    Ok(LoadedModelParts {
+        model: SequenceClassifierModel::ModernBert(loaded),
+        labels: label_indices,
         max_seq_len,
-        cfg.pad_token_id,
-    ))
+        pad_token_id: cfg.pad_token_id,
+    })
 }
 
 #[derive(Debug, serde::Deserialize)]

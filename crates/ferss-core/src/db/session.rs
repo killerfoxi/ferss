@@ -192,10 +192,10 @@ impl Store {
 
         let feed_sql = format!(
             "SELECT {},
-                    COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.is_read = 0 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.is_read = 0 AND e.fetched_at > ?1 THEN 1 ELSE 0 END), 0),
-                    COUNT(e.id),
-                    COALESCE(SUM(CASE WHEN e.id IS NOT NULL AND e.filter_state = 'muted' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN e.feed_id IS NOT NULL AND e.is_read = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN e.feed_id IS NOT NULL AND e.is_read = 0 AND e.fetched_at > ?1 THEN 1 ELSE 0 END), 0),
+                    COUNT(e.feed_id),
+                    COALESCE(SUM(CASE WHEN e.feed_id IS NOT NULL AND e.filter_state = 'muted' THEN 1 ELSE 0 END), 0)
              FROM feeds f
              LEFT JOIN entries e ON e.feed_id = f.id
              WHERE f.deleted_at IS NULL

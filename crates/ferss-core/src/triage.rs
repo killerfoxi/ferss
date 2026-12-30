@@ -847,12 +847,12 @@ mod tests {
 
     #[test]
     fn split_semantic_clauses_handles_commas_semicolons_newlines_and_leading_or() {
-        let criterion = "Rust programming, Choas Communication Congress (*c3) talks, AI security or tooling, or notable new open source project";
+        let criterion = "Rust programming, Chaos Communication Congress (*c3) talks, AI security or tooling, or notable new open source project";
         assert_eq!(
             split_semantic_clauses(criterion),
             vec![
                 "Rust programming",
-                "Choas Communication Congress (*c3) talks",
+                "Chaos Communication Congress (*c3) talks",
                 "AI security or tooling",
                 "notable new open source project",
             ]
@@ -911,7 +911,7 @@ mod tests {
             TriageAction::Highlight,
             TriageMatcher::Semantic {
                 criterion: RulePattern::parse(
-                    "Rust programming, Choas Communication Congress (*c3) talks, AI security or tooling, or notable new open source project",
+                    "Rust programming, Chaos Communication Congress (*c3) talks, AI security or tooling, or notable new open source project",
                 )?,
                 threshold: ConfidenceScore::new(0.70)?,
             },
@@ -930,7 +930,7 @@ mod tests {
         let scorer = Arc::new(CapturingScorer {
             calls: AtomicUsize::new(0),
             captured: std::sync::Mutex::new(Vec::new()),
-            // Highest score is clause index 1 ("Choas Communication Congress (*c3) talks").
+            // Highest score is clause index 1 ("Chaos Communication Congress (*c3) talks").
             scores: vec![0.12, 0.89, 0.30, 0.89, 0.05],
         });
         let engine =
@@ -958,7 +958,7 @@ mod tests {
             captured,
             vec![vec![
                 "Rust programming",
-                "Choas Communication Congress (*c3) talks",
+                "Chaos Communication Congress (*c3) talks",
                 "AI security or tooling",
                 "notable new open source project",
                 "sports news",
@@ -968,7 +968,7 @@ mod tests {
         assert_eq!(decision.relevance_score, Some(ConfidenceScore::new(0.89)?));
         assert_eq!(
             decision.filter_reason.as_deref(),
-            Some("Topic: Global Tier 2 — Choas Communication Congress (*c3) talks (89%)")
+            Some("Topic: Global Tier 2 — Chaos Communication Congress (*c3) talks (89%)")
         );
         Ok(())
     }
