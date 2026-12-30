@@ -36,9 +36,11 @@ pub use domain::{
     ParseTriageActionError, ParseUrlError, ParseUsernameError, PollSuccess, PruneStats,
     PurgeFeedStats, ReadFilter, ReadState, ReadingFont, ReapplyTriageStats, RetentionPolicy,
     RulePattern, SanitizedHtml, SearchHit, SearchQuery, SessionWatermark, SidebarSummary,
-    SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode, SyncEntityType,
-    SyncEvent, SyncOp, TriageAction, TriageDecision, TriageEntryCandidate, TriageMatcher,
-    TriageRule, TriageRuleId, TriageRuleUpdate, UiPreferences, UnixMillis, Username,
+    SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope, StreamViewMode,
+    SubscribeFailureKind, SubscribeJobId, SubscribeJobSnapshot, SubscribeJobStatus,
+    SubscribeProgress, SubscribeStage, SyncEntityType, SyncEvent, SyncOp, TriageAction,
+    TriageDecision, TriageEntryCandidate, TriageMatcher, TriageRule, TriageRuleId,
+    TriageRuleUpdate, UiPreferences, UnixMillis, Username,
 };
 pub use fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedFormat, FeedHttpClient, FeedHttpClientConfig,

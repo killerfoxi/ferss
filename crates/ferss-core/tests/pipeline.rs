@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use ferss_core::{
     ArticleUrl, ClassifierStatus, ConfidenceScore, FeedFormat, FeedHttpClient,
-    FeedHttpClientConfig, FeedTitle, FeedUrl, FullTextMode, NewTriageRule, PollerConfig,
+    FeedHttpClientConfig, FeedTitle, FeedUrl, FolderId, FullTextMode, NewTriageRule, PollerConfig,
     ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, RulePattern, SearchQuery,
     SemanticScoreError, SemanticScoreFuture, SemanticScorer, SortOrder, Store, StreamQuery,
-    StreamScope, TriageAction, TriageEngine, TriageMatcher, UnixMillis,
+    StreamScope, SubscribeFailureKind, SubscribeJobId, SubscribeJobStatus, SubscribeProgress,
+    SubscribeStage, TriageAction, TriageEngine, TriageMatcher, UnixMillis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -667,5 +668,245 @@ async fn refresh_skips_semantic_triage_for_already_seen_entries()
         }
     ));
     assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+fn assert_stage_items(events: &[SubscribeProgress], stage: SubscribeStage, expected_total: usize) {
+    let items: Vec<_> = events.iter().filter(|e| e.stage == stage).collect();
+    assert_eq!(
+        items.len(),
+        expected_total,
+        "stage {stage:?} count mismatch"
+    );
+    for (idx, item) in items.iter().enumerate() {
+        assert_eq!(
+            (item.current, item.total),
+            (Some(idx + 1), Some(expected_total))
+        );
+    }
+}
+
+#[tokio::test]
+async fn subscribe_with_progress_emits_monotonic_stages_with_rules_and_full_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let article_html = r"<!doctype html><html><head><title>Article</title></head><body>
+        <article><h1>Full Article</h1>
+        <p>This is a full-length article body extracted by Readability for subscribe progress testing across multiple entries.</p>
+        <p>Adding a second substantial paragraph ensures extraction succeeds consistently during automated test runs.</p>
+        </article></body></html>";
+
+    let server = MockServer::start(move |req| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match req.path.as_str() {
+            "/feed.xml" => MockResponse::ok(
+                "application/rss+xml",
+                format!(
+                    r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Progress Feed</title>
+                    <item><guid>p1</guid><title>Rust One</title><link>{base}/a1</link><description>First</description></item>
+                    <item><guid>p2</guid><title>Rust Two</title><link>{base}/a2</link><description>Second</description></item>
+                    </channel></rss>"#
+                ),
+            ),
+            "/a1" | "/a2" => MockResponse::ok("text/html", article_html),
+            _ => MockResponse {
+                status: "404 Not Found",
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let service = make_service(1024 * 1024).await;
+    service
+        .store()
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: None,
+                name: RulePattern::parse("Rust")?,
+                action: TriageAction::Highlight,
+                matcher: TriageMatcher::Keyword {
+                    pattern: RulePattern::parse("rust")?,
+                    field: ferss_core::MatchField::Title,
+                },
+                enabled: true,
+            },
+            UnixMillis::now(),
+        )
+        .await?;
+
+    let mut events: Vec<SubscribeProgress> = Vec::new();
+    let feed_url = FeedUrl::parse(&server.url("/feed.xml"))?;
+    let outcome = service
+        .subscribe_with_progress(feed_url, None, None, FullTextMode::OnPoll, |progress| {
+            events.push(progress);
+        })
+        .await?;
+    assert!(matches!(
+        outcome.refresh.status,
+        RefreshStatus::Updated {
+            entries_added: 2,
+            full_text_extracted: 2,
+            ..
+        }
+    ));
+
+    for pair in events.windows(2) {
+        assert!(pair[1].percent >= pair[0].percent, "regressed: {pair:?}");
+        assert!(pair[1].stage >= pair[0].stage, "regressed: {pair:?}");
+    }
+    assert_eq!(
+        events.first().map(|e| (e.stage, e.percent)),
+        Some((SubscribeStage::Saving, 5))
+    );
+    assert_eq!(
+        events.last().map(|e| (e.stage, e.percent)),
+        Some((SubscribeStage::Completed, 100))
+    );
+    assert_stage_items(&events, SubscribeStage::Classifying, 2);
+    assert_stage_items(&events, SubscribeStage::ExtractingFullText, 2);
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.stage == SubscribeStage::Classifying)
+            .all(|e| e.percent <= 72)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find(|e| e.stage == SubscribeStage::SavingEntries)
+            .map(|e| e.percent),
+        Some(75)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .rfind(|e| e.stage == SubscribeStage::ExtractingFullText)
+            .map(|e| e.percent),
+        Some(98)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscribe_with_progress_skips_classification_and_extraction_in_manual_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Manual Feed</title>
+        <item><guid>m1</guid><title>One</title><description>Body</description></item>
+    </channel></rss>"#;
+    let server = MockServer::start(move |_| MockResponse::ok("application/rss+xml", rss)).await;
+    let manual_service = make_service(1024 * 1024).await;
+    let mut manual_events: Vec<SubscribeProgress> = Vec::new();
+    let feed_url_manual = FeedUrl::parse(&server.url("/feed.xml"))?;
+    manual_service
+        .subscribe_with_progress(
+            feed_url_manual,
+            None,
+            None,
+            FullTextMode::Manual,
+            |progress| manual_events.push(progress),
+        )
+        .await?;
+    let stages: Vec<_> = manual_events.iter().map(|e| (e.stage, e.percent)).collect();
+    assert_eq!(
+        stages,
+        vec![
+            (SubscribeStage::Saving, 5),
+            (SubscribeStage::Fetching, 15),
+            (SubscribeStage::Parsing, 28),
+            (SubscribeStage::SavingEntries, 92),
+            (SubscribeStage::Completed, 100),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_subscribe_job_lifecycle_and_error_kinds() -> Result<(), Box<dyn std::error::Error>> {
+    let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Job Feed</title>
+        <item><guid>j1</guid><title>One</title></item>
+        <item><guid>j2</guid><title>Two</title></item>
+    </channel></rss>"#;
+    let server = MockServer::start(move |_| MockResponse::ok("application/rss+xml", rss)).await;
+    let service = make_service(1024 * 1024).await;
+
+    assert_eq!(service.subscribe_job_status(SubscribeJobId::new()), None);
+
+    let url = FeedUrl::parse(&server.url("/job.xml"))?;
+    let initial = service.start_subscribe_job(url.clone(), None, None, FullTextMode::Manual);
+    assert!(matches!(
+        initial.status,
+        SubscribeJobStatus::Running {
+            progress: SubscribeProgress {
+                stage: SubscribeStage::Saving,
+                percent: 5,
+                ..
+            }
+        }
+    ));
+
+    let mut completed = None;
+    for _ in 0..80 {
+        if let Some(snap) = service.subscribe_job_status(initial.job_id)
+            && let SubscribeJobStatus::Completed {
+                entries_added,
+                full_text_extracted,
+                fetch_error,
+                progress,
+                ..
+            } = snap.status
+        {
+            assert_eq!(entries_added, 2);
+            assert_eq!(full_text_extracted, 0);
+            assert_eq!(fetch_error, None);
+            assert_eq!(progress.percent, 100);
+            completed = Some(());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(completed.is_some(), "subscribe job should complete");
+
+    // Duplicate URL finishes with Conflict.
+    let dup = service.start_subscribe_job(url.clone(), None, None, FullTextMode::Manual);
+    let mut dup_failed = false;
+    for _ in 0..80 {
+        if let Some(snap) = service.subscribe_job_status(dup.job_id)
+            && let SubscribeJobStatus::Failed { kind, progress, .. } = snap.status
+        {
+            assert_eq!(kind, SubscribeFailureKind::Conflict);
+            assert_eq!(progress.stage, SubscribeStage::Failed);
+            dup_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        dup_failed,
+        "duplicate subscribe job should fail with Conflict"
+    );
+
+    // Missing folder finishes with NotFound.
+    let other_url = FeedUrl::parse(&server.url("/other.xml"))?;
+    let missing_folder =
+        service.start_subscribe_job(other_url, None, Some(FolderId::new()), FullTextMode::Manual);
+    let mut folder_failed = false;
+    for _ in 0..80 {
+        if let Some(snap) = service.subscribe_job_status(missing_folder.job_id)
+            && let SubscribeJobStatus::Failed { kind, .. } = snap.status
+        {
+            assert_eq!(kind, SubscribeFailureKind::NotFound);
+            folder_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        folder_failed,
+        "missing folder job should fail with NotFound"
+    );
     Ok(())
 }

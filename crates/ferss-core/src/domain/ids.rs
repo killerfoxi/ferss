@@ -112,6 +112,13 @@ define_uuid_id!(
     Uuid::now_v7()
 );
 
+define_uuid_id!(
+    /// Unique identifier for an asynchronous feed subscription job.
+    SubscribeJobId,
+    "Generates a new time-ordered `UUIDv7` identifier.",
+    Uuid::now_v7()
+);
+
 /// Error returned when parsing a stored [`EntryUid`] fails.
 #[derive(Debug, Error)]
 #[error("invalid entry UID '{input}': expected 64 lowercase hexadecimal characters")]

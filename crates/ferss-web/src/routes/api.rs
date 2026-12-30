@@ -8,7 +8,8 @@ use axum::{Extension, Json};
 use ferss_core::{
     EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, Folder, FolderId, FolderName,
     FullTextMode, ReaderService, RefreshJobStatus, RefreshOutcome, RefreshStatus, SidebarSummary,
-    StreamScope, UiPreferences, UnixMillis,
+    StreamScope, SubscribeJobId, SubscribeJobSnapshot, SubscribeJobStatus, UiPreferences,
+    UnixMillis,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -191,6 +192,73 @@ pub async fn subscribe_feed(
             redirect_url,
         }),
     ))
+}
+
+/// Response body for `POST /api/feeds/subscribe` and `GET /api/feeds/subscribe/{id}`.
+#[derive(Debug, Serialize)]
+pub struct SubscribeJobResponse {
+    /// Identifier of the background subscribe job.
+    pub job_id: SubscribeJobId,
+    /// Current status and progress payload.
+    pub status: SubscribeJobStatus,
+    /// URL to navigate to once the subscription finishes.
+    pub redirect_url: Option<String>,
+}
+
+impl From<SubscribeJobSnapshot> for SubscribeJobResponse {
+    fn from(snapshot: SubscribeJobSnapshot) -> Self {
+        let redirect_url = match &snapshot.status {
+            SubscribeJobStatus::Completed { feed, .. } => Some(format!("/stream/feed/{}", feed.id)),
+            SubscribeJobStatus::Running { .. } | SubscribeJobStatus::Failed { .. } => None,
+        };
+        Self {
+            job_id: snapshot.job_id,
+            status: snapshot.status,
+            redirect_url,
+        }
+    }
+}
+
+/// Starts an asynchronous feed subscription job (`POST /api/feeds/subscribe`).
+///
+/// Validates input upfront (`400 Bad Request` on invalid fields) and returns `202 Accepted`
+/// immediately so clients can poll `GET /api/feeds/subscribe/{id}` for live progress.
+///
+/// # Errors
+/// Returns [`ApiError`] if the URL, title, folder ID, or full-text mode is invalid.
+pub async fn start_subscribe_job(
+    Extension(service): Extension<Arc<ReaderService>>,
+    Json(body): Json<SubscribeFeedRequest>,
+) -> Result<(StatusCode, Json<SubscribeJobResponse>), ApiError> {
+    let url = FeedUrl::parse_user_input(&body.url)?;
+    let custom_title = parse_optional_feed_title(body.custom_title.as_deref())?;
+    let folder_id = parse_optional_folder_id(body.folder_id.as_deref())?;
+    let full_text_mode = resolve_full_text_mode(
+        body.full_text_mode.as_deref(),
+        body.fetch_full_text,
+        FullTextMode::Manual,
+    )?;
+
+    let snapshot = service.start_subscribe_job(url, custom_title, folder_id, full_text_mode);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SubscribeJobResponse::from(snapshot)),
+    ))
+}
+
+/// Reports live progress and completion status for a subscribe job (`GET /api/feeds/subscribe/{id}`).
+///
+/// # Errors
+/// Returns [`ApiError`] if `id` is malformed (`400`) or the job is unknown or expired (`404`).
+pub async fn subscribe_job_status(
+    Extension(service): Extension<Arc<ReaderService>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<SubscribeJobResponse>, ApiError> {
+    let job_id: SubscribeJobId = raw_id.parse().map_err(WebError::from)?;
+    let snapshot = service
+        .subscribe_job_status(job_id)
+        .ok_or_else(|| WebError::not_found(format!("subscribe job {job_id} not found")))?;
+    Ok(Json(SubscribeJobResponse::from(snapshot)))
 }
 
 /// Three-state JSON patch field distinguishing omitted keys, explicit `null`, and values.

@@ -1684,3 +1684,138 @@ async fn async_refresh_returns_202_and_status_endpoint_reports_completion() {
     }
     assert!(finished, "async refresh should transition to completed");
 }
+
+#[tokio::test]
+async fn subscribe_modal_uses_pure_css_without_svg() {
+    let state = test_state(20).await;
+    let app = router(state);
+
+    let (status, _, css) = send(app.clone(), Method::GET, "/assets/style.css", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(css.contains("@property --progress"));
+    assert!(css.contains("conic-gradient"));
+    assert!(css.contains(".css-spinner"));
+    assert!(css.contains("@keyframes ferss-spin"));
+
+    let (status, _, html) = send(app, Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let Some(modal_start) = html.find(r#"id="subscribe-modal""#) else {
+        panic!("expected subscribe-modal in HTML");
+    };
+    let Some(modal_rel_end) = html[modal_start..].find(r#"id="settings-modal""#) else {
+        panic!("expected settings-modal after subscribe-modal");
+    };
+    let modal_html = &html[modal_start..modal_start + modal_rel_end];
+    assert!(modal_html.contains(r#"id="discover-progress""#));
+    assert!(modal_html.contains("css-spinner"));
+    assert!(modal_html.contains(r#"id="subscribe-step-progress""#));
+    assert!(modal_html.contains(r#"id="subscribe-progress-ring""#));
+    assert!(modal_html.contains(r#"role="progressbar""#));
+    assert!(modal_html.contains(r#"id="subscribe-progress-steps""#));
+    assert!(modal_html.contains(r#"data-stage="extracting_full_text""#));
+    assert!(
+        !modal_html.contains("<svg"),
+        "subscribe modal must use pure CSS with zero SVG"
+    );
+}
+
+#[tokio::test]
+async fn async_subscribe_progress_api_polls_to_completion() {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |path| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match path {
+            "/feed.xml" => ("200 OK", "application/rss+xml", rss_fixture(base)),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+
+    let state = test_state(20).await;
+    let app = router(state);
+
+    // Malformed job ID -> 400; unknown job ID -> 404.
+    let (status, _, _) = send(
+        app.clone(),
+        Method::GET,
+        "/api/feeds/subscribe/not-a-uuid",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let unknown_id = ferss_core::SubscribeJobId::new();
+    let (status, _, _) = send(
+        app.clone(),
+        Method::GET,
+        &format!("/api/feeds/subscribe/{unknown_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Invalid URL and invalid full_text_mode -> 400 JSON upfront.
+    let (status, _, bad_url) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds/subscribe",
+        Some(json!({ "url": "javascript:alert(1)" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={bad_url}");
+
+    let (status, _, bad_mode) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds/subscribe",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "full_text_mode": "bogus"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={bad_mode}");
+
+    // Valid async subscribe returns 202 and polls to completion with redirect_url.
+    let (status, _, start_body) = send(
+        app.clone(),
+        Method::POST,
+        "/api/feeds/subscribe",
+        Some(json!({
+            "url": format!("{}/feed.xml", server.base_url),
+            "full_text_mode": "manual"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body={start_body}");
+    let started = parse_json(&start_body);
+    let job_id = started["job_id"].as_str().unwrap_or("").to_owned();
+    assert_ne!(job_id, "");
+    assert_eq!(started["status"]["state"], "running");
+    assert!(started["redirect_url"].is_null());
+
+    let mut completed = false;
+    for _ in 0..80 {
+        let (status, _, poll_body) = send(
+            app.clone(),
+            Method::GET,
+            &format!("/api/feeds/subscribe/{job_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={poll_body}");
+        let polled = parse_json(&poll_body);
+        if polled["status"]["state"] == "completed" {
+            let feed_id = polled["status"]["feed"]["id"].as_str().unwrap_or("");
+            assert_eq!(polled["status"]["entries_added"], 3);
+            assert_eq!(polled["status"]["progress"]["percent"], 100);
+            assert_eq!(polled["redirect_url"], format!("/stream/feed/{feed_id}"));
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(completed, "async subscribe job should reach completed");
+}

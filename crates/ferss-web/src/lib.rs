@@ -141,28 +141,7 @@ pub struct ServeError(#[from] std::io::Error);
 
 /// Builds the complete `ferss` Axum [`Router`] with HTML pages, JSON API, and embedded assets.
 pub fn router(state: Arc<WebState>) -> Router {
-    Router::new()
-        // Static assets embedded into the binary
-        .route("/assets/style.css", get(routes::assets::stylesheet))
-        .route("/assets/app.js", get(routes::assets::script))
-        .route("/assets/logo.svg", get(routes::assets::logo))
-        .route("/assets/favicon.svg", get(routes::assets::favicon))
-        .route(
-            "/assets/fonts/ibm-plex-sans-latin.woff2",
-            get(routes::assets::font_ibm_plex_sans),
-        )
-        .route(
-            "/assets/fonts/literata-latin.woff2",
-            get(routes::assets::font_literata),
-        )
-        .route(
-            "/assets/fonts/ibm-plex-mono-latin-400.woff2",
-            get(routes::assets::font_ibm_plex_mono_400),
-        )
-        .route(
-            "/assets/fonts/ibm-plex-mono-latin-600.woff2",
-            get(routes::assets::font_ibm_plex_mono_600),
-        )
+    asset_routes()
         // Authentication
         .route("/login", get(routes::auth::login_page))
         .route("/login", post(routes::auth::login_submit))
@@ -197,6 +176,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         // JSON & fragment API
         .route("/api/discover", post(routes::api::discover))
         .route("/api/feeds", post(routes::api::subscribe_feed))
+        .route(
+            "/api/feeds/subscribe",
+            post(routes::api::start_subscribe_job),
+        )
+        .route(
+            "/api/feeds/subscribe/{id}",
+            get(routes::api::subscribe_job_status),
+        )
         .route("/api/feeds/{id}", patch(routes::api::update_feed))
         .route("/api/feeds/{id}", delete(routes::api::delete_feed))
         .route("/api/feeds/{id}/refresh", post(routes::api::refresh_feed))
@@ -239,6 +226,30 @@ pub fn router(state: Arc<WebState>) -> Router {
             auth::require_auth,
         ))
         .with_state(state)
+}
+
+fn asset_routes() -> Router<Arc<WebState>> {
+    Router::new()
+        .route("/assets/style.css", get(routes::assets::stylesheet))
+        .route("/assets/app.js", get(routes::assets::script))
+        .route("/assets/logo.svg", get(routes::assets::logo))
+        .route("/assets/favicon.svg", get(routes::assets::favicon))
+        .route(
+            "/assets/fonts/ibm-plex-sans-latin.woff2",
+            get(routes::assets::font_ibm_plex_sans),
+        )
+        .route(
+            "/assets/fonts/literata-latin.woff2",
+            get(routes::assets::font_literata),
+        )
+        .route(
+            "/assets/fonts/ibm-plex-mono-latin-400.woff2",
+            get(routes::assets::font_ibm_plex_mono_400),
+        )
+        .route(
+            "/assets/fonts/ibm-plex-mono-latin-600.woff2",
+            get(routes::assets::font_ibm_plex_mono_600),
+        )
 }
 
 /// Serves `ferss` on `listener` until `shutdown` transitions to `true` (or its sender drops).

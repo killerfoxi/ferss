@@ -5,7 +5,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::ids::{DeviceId, EntryId, EntryUid, EventId, FeedId, FolderId, TriageRuleId};
+use super::ids::{
+    DeviceId, EntryId, EntryUid, EventId, FeedId, FolderId, SubscribeJobId, TriageRuleId,
+};
 use super::text::{FeedTitle, FolderName, SanitizedHtml};
 use super::time::{HlcTimestamp, UnixMillis};
 use super::triage::{ConfidenceScore, FilterState, RulePattern, TriageAction, TriageMatcher};
@@ -887,6 +889,97 @@ pub struct SyncEvent {
     pub op: SyncOp,
     /// Timestamp when acknowledged by a sync peer (`None` while unsynced).
     pub synced_at: Option<UnixMillis>,
+}
+
+/// Pipeline stage emitted during feed subscription and initial ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscribeStage {
+    /// Persisting the new feed subscription row.
+    Saving,
+    /// Downloading the feed document from the remote server.
+    Fetching,
+    /// Parsing the RSS, Atom, or JSON Feed payload.
+    Parsing,
+    /// Evaluating enabled triage filter rules on unseen entries.
+    Classifying,
+    /// Inserting triaged entries and updating the search index.
+    SavingEntries,
+    /// Extracting full article HTML via Readability for new entries.
+    ExtractingFullText,
+    /// Subscription and initial refresh finished.
+    Completed,
+    /// Subscription failed before completion.
+    Failed,
+}
+
+/// Live progress snapshot reported while subscribing to a feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeProgress {
+    /// Active pipeline stage.
+    pub stage: SubscribeStage,
+    /// Overall completion percentage (`0..=100`).
+    pub percent: u8,
+    /// Completed item count for multi-item stages (`Classifying`, `ExtractingFullText`).
+    pub current: Option<usize>,
+    /// Total item count for multi-item stages (`Classifying`, `ExtractingFullText`).
+    pub total: Option<usize>,
+    /// Human-readable status detail.
+    pub detail: String,
+}
+
+/// Error category returned when an asynchronous subscribe job fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscribeFailureKind {
+    /// The feed URL is already subscribed.
+    Conflict,
+    /// The requested folder does not exist.
+    NotFound,
+    /// Unexpected storage or internal error.
+    Internal,
+}
+
+/// Status snapshot of an asynchronous feed subscription job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SubscribeJobStatus {
+    /// Subscription and initial refresh are currently executing.
+    Running {
+        /// Latest pipeline progress update.
+        progress: SubscribeProgress,
+    },
+    /// Subscription finished (initial fetch may record a recoverable `fetch_error`).
+    Completed {
+        /// Persisted feed subscription metadata.
+        feed: Box<Feed>,
+        /// Number of new entries inserted during the initial fetch.
+        entries_added: usize,
+        /// Number of newly inserted entries that had full text auto-extracted.
+        full_text_extracted: usize,
+        /// Recoverable initial fetch or parse error message, if any.
+        fetch_error: Option<String>,
+        /// Terminal progress snapshot (`100%`).
+        progress: SubscribeProgress,
+    },
+    /// Subscription failed before completing.
+    Failed {
+        /// Human-readable error message.
+        error: String,
+        /// Failure category for HTTP status mapping.
+        kind: SubscribeFailureKind,
+        /// Progress snapshot at the point of failure.
+        progress: SubscribeProgress,
+    },
+}
+
+/// Snapshot binding a [`SubscribeJobId`] to its current [`SubscribeJobStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeJobSnapshot {
+    /// Identifier of the background subscribe job.
+    pub job_id: SubscribeJobId,
+    /// Current status and progress payload.
+    pub status: SubscribeJobStatus,
 }
 
 #[cfg(test)]

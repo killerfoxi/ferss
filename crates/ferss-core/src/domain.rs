@@ -9,7 +9,7 @@ pub mod urls;
 
 pub use ids::{
     DeviceId, EntryId, EntryIdentity, EntryUid, EventId, FeedId, FolderId, ParseEntryUidError,
-    ParseIdError, TriageRuleId,
+    ParseIdError, SubscribeJobId, TriageRuleId,
 };
 pub use models::{
     ClearEntriesStats, Feed, FeedOverview, FeedUpdate, Folder, FolderOverview, FullTextMode,
@@ -17,7 +17,8 @@ pub use models::{
     ParseSortOrderError, ParseStreamViewModeError, ParseSyncEntityTypeError, PollSuccess,
     PruneStats, PurgeFeedStats, ReadFilter, ReadState, ReadingFont, RetentionPolicy, SearchHit,
     SessionWatermark, SidebarSummary, SortOrder, StoreStats, StreamEntry, StreamQuery, StreamScope,
-    StreamViewMode, SyncEntityType, SyncEvent, SyncOp, UiPreferences,
+    StreamViewMode, SubscribeFailureKind, SubscribeJobSnapshot, SubscribeJobStatus,
+    SubscribeProgress, SubscribeStage, SyncEntityType, SyncEvent, SyncOp, UiPreferences,
 };
 pub use text::{
     EmptySearchQueryError, FeedTitle, FolderName, MAX_USERNAME_LEN, ParseFeedTitleError,

@@ -350,6 +350,7 @@
   /* Pending callbacks for reusable rename & confirm modals */
   let renameSubmitHandler = null;
   let confirmSubmitHandler = null;
+  let subscribeInFlight = false;
 
   /* Sidebar context menu state */
   let contextMenuTrigger = null;
@@ -370,6 +371,7 @@
 
   function closeModals() {
     for (const modal of qsa(".modal")) {
+      if (subscribeInFlight && modal.id === "subscribe-modal") continue;
       modal.hidden = true;
     }
     renameSubmitHandler = null;
@@ -516,15 +518,33 @@
     return qs(".modal:not([hidden])");
   }
 
+  function setSubscribeCloseLocked(locked) {
+    subscribeInFlight = locked;
+    const modal = qs("#subscribe-modal");
+    if (!modal) return;
+    for (const btn of qsa("button[data-close-modal]", modal)) {
+      btn.disabled = locked;
+    }
+  }
+
   function openSubscribeModal() {
+    if (subscribeInFlight) return;
     const step1 = qs("#subscribe-step-discover");
     const step2 = qs("#subscribe-step-confirm");
+    const step3 = qs("#subscribe-step-progress");
+    const discoverProgress = qs("#discover-progress");
     const err1 = qs("#subscribe-error");
     const err2 = qs("#subscribe-confirm-error");
+    const err3 = qs("#subscribe-progress-error");
+    const progActions = qs("#subscribe-progress-actions");
     if (step1) step1.hidden = false;
     if (step2) step2.hidden = true;
+    if (step3) step3.hidden = true;
+    if (discoverProgress) discoverProgress.hidden = true;
     if (err1) err1.hidden = true;
     if (err2) err2.hidden = true;
+    if (err3) err3.hidden = true;
+    if (progActions) progActions.hidden = true;
     openModal("subscribe-modal", { focusSelector: "#subscribe-url-input" });
     const urlInput = qs("#subscribe-url-input");
     if (urlInput) {
@@ -590,20 +610,143 @@
     el.textContent = "";
   }
 
+  const SUBSCRIBE_STAGE_ORDER = [
+    "saving",
+    "fetching",
+    "parsing",
+    "classifying",
+    "saving_entries",
+    "extracting_full_text",
+  ];
+  const SUBSCRIBE_POLL_MS = 250;
+  const delayMs = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+  function resetSubscribeProgressView({ fullTextOnPoll }) {
+    const ring = qs("#subscribe-progress-ring");
+    const percentEl = qs("#subscribe-progress-percent");
+    const detailEl = qs("#subscribe-progress-detail");
+    const errEl = qs("#subscribe-progress-error");
+    const actionsEl = qs("#subscribe-progress-actions");
+    const stepsList = qs("#subscribe-progress-steps");
+
+    if (ring) {
+      ring.style.setProperty("--progress", "0%");
+      ring.setAttribute("aria-valuenow", "0");
+      ring.classList.remove("is-complete", "is-failed");
+    }
+    if (percentEl) percentEl.textContent = "0%";
+    if (detailEl) detailEl.textContent = "Preparing…";
+    hideFormError(errEl);
+    if (actionsEl) actionsEl.hidden = true;
+
+    if (stepsList) {
+      for (const li of qsa(".progress-step", stepsList)) {
+        const isExtract = li.dataset.stage === "extracting_full_text";
+        li.classList.toggle("hidden", isExtract && !fullTextOnPoll);
+        li.classList.remove("is-done", "is-active", "is-failed");
+        li.classList.add("is-pending");
+        const icon = qs(".progress-step-icon", li);
+        if (icon) icon.textContent = "○";
+        const count = qs(".progress-step-count", li);
+        if (count) count.textContent = "";
+      }
+    }
+  }
+
+  function renderSubscribeProgress(
+    progress,
+    { isComplete = false, isFailed = false, fallbackStage = "saving" } = {}
+  ) {
+    if (!progress) return;
+    const rawPercent = Number(progress.percent);
+    const percent = isComplete
+      ? 100
+      : Math.max(0, Math.min(100, Number.isFinite(rawPercent) ? Math.round(rawPercent) : 0));
+
+    const ring = qs("#subscribe-progress-ring");
+    const percentEl = qs("#subscribe-progress-percent");
+    const detailEl = qs("#subscribe-progress-detail");
+    const stepsList = qs("#subscribe-progress-steps");
+
+    if (ring) {
+      ring.style.setProperty("--progress", `${percent}%`);
+      ring.setAttribute("aria-valuenow", String(percent));
+      ring.classList.toggle("is-complete", isComplete);
+      ring.classList.toggle("is-failed", isFailed);
+    }
+    if (percentEl) percentEl.textContent = `${percent}%`;
+    if (detailEl && typeof progress.detail === "string") {
+      detailEl.textContent = progress.detail;
+    }
+
+    if (!stepsList) return;
+    const effectiveStage =
+      progress.stage === "failed" ? fallbackStage : progress.stage;
+    const activeIdx = SUBSCRIBE_STAGE_ORDER.indexOf(effectiveStage);
+    const markAllDone = isComplete || progress.stage === "completed";
+
+    for (const li of qsa(".progress-step", stepsList)) {
+      const stage = li.dataset.stage || "";
+      const idx = SUBSCRIBE_STAGE_ORDER.indexOf(stage);
+      const icon = qs(".progress-step-icon", li);
+      const count = qs(".progress-step-count", li);
+
+      li.classList.remove("is-done", "is-active", "is-pending", "is-failed");
+      if (markAllDone || (activeIdx !== -1 && idx !== -1 && idx < activeIdx)) {
+        li.classList.add("is-done");
+        if (icon) icon.textContent = "✓";
+      } else if (idx === activeIdx) {
+        li.classList.add("is-active");
+        if (isFailed) {
+          li.classList.add("is-failed");
+          if (icon) icon.textContent = "!";
+        } else if (icon) {
+          icon.textContent = "●";
+        }
+        if (count) {
+          count.textContent =
+            progress.current != null && progress.total != null
+              ? `(${progress.current} / ${progress.total})`
+              : "";
+        }
+      } else {
+        li.classList.add("is-pending");
+        if (icon) icon.textContent = "○";
+        if (count) count.textContent = "";
+      }
+    }
+  }
+
   function initSubscribeFlow() {
     const discoverForm = qs("#discover-form");
     const confirmForm = qs("#subscribe-confirm-form");
     const backBtn = qs("#btn-subscribe-back");
+    const progressBackBtn = qs("#btn-subscribe-progress-back");
+    const discoverProgress = qs("#discover-progress");
     const step1 = qs("#subscribe-step-discover");
     const step2 = qs("#subscribe-step-confirm");
+    const step3 = qs("#subscribe-step-progress");
+    const feedLabelEl = qs("#subscribe-progress-feed-label");
     const err1 = qs("#subscribe-error");
     const err2 = qs("#subscribe-confirm-error");
+    const err3 = qs("#subscribe-progress-error");
+    const progActions = qs("#subscribe-progress-actions");
 
     if (backBtn) {
       backBtn.addEventListener("click", () => {
         if (step2) step2.hidden = true;
         if (step1) step1.hidden = false;
         hideFormError(err2);
+      });
+    }
+
+    if (progressBackBtn) {
+      progressBackBtn.addEventListener("click", () => {
+        if (subscribeInFlight) return;
+        if (step3) step3.hidden = true;
+        if (step2) step2.hidden = false;
+        hideFormError(err3);
+        if (progActions) progActions.hidden = true;
       });
     }
 
@@ -618,6 +761,7 @@
           btn.disabled = true;
           btn.textContent = "Discovering…";
         }
+        if (discoverProgress) discoverProgress.hidden = false;
         try {
           const res = await api("/api/discover", { method: "POST", body: { url } });
           if (!res.candidates || res.candidates.length === 0) {
@@ -630,6 +774,7 @@
         } catch (err) {
           showFormError(err1, err.message);
         } finally {
+          if (discoverProgress) discoverProgress.hidden = true;
           if (btn) {
             btn.disabled = false;
             btn.textContent = "Discover";
@@ -641,6 +786,7 @@
     if (confirmForm) {
       confirmForm.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (subscribeInFlight) return;
         hideFormError(err2);
         const selected = qsa('input[name="candidate_url"]:checked', confirmForm);
         if (selected.length === 0) {
@@ -651,35 +797,119 @@
         const customTitleRaw = qs("#subscribe-custom-title")?.value.trim() || null;
         const folderId = qs("#subscribe-folder")?.value || null;
         const fullTextMode = qs("#subscribe-full-text-mode")?.value || "manual";
-        const btn = qs("#btn-confirm-subscribe");
-        if (btn) {
-          btn.disabled = true;
-          btn.textContent = "Subscribing…";
-        }
+        const fullTextOnPoll = fullTextMode === "on_poll";
+
+        if (step2) step2.hidden = true;
+        if (step3) step3.hidden = false;
+        resetSubscribeProgressView({ fullTextOnPoll });
+        setSubscribeCloseLocked(true);
+
+        let lastStage = "saving";
+        let lastProgress = {
+          stage: "saving",
+          percent: 5,
+          current: null,
+          total: null,
+          detail: "Preparing…",
+        };
 
         try {
           let lastRedirect = "/";
-          for (const input of selected) {
+          for (let idx = 0; idx < selected.length; idx += 1) {
+            const input = selected[idx];
+            const item = input.closest(".candidate-item");
+            const candidateTitle =
+              (selected.length === 1 && customTitleRaw) ||
+              qs(".candidate-title-row span", item)?.textContent?.trim() ||
+              input.value;
+
+            if (feedLabelEl) {
+              feedLabelEl.textContent =
+                selected.length === 1
+                  ? candidateTitle
+                  : `Feed ${idx + 1} of ${selected.length} — ${candidateTitle}`;
+            }
+
+            if (idx > 0) {
+              lastStage = "saving";
+              lastProgress = {
+                stage: "saving",
+                percent: 5,
+                current: null,
+                total: null,
+                detail: "Preparing…",
+              };
+              resetSubscribeProgressView({ fullTextOnPoll });
+            }
+
             const payload = {
               url: input.value,
               custom_title: selected.length === 1 ? customTitleRaw : null,
               folder_id: folderId,
               full_text_mode: fullTextMode,
             };
-            const res = await api("/api/feeds", { method: "POST", body: payload });
-            lastRedirect = res.redirect_url || lastRedirect;
+
+            let job = await api("/api/feeds/subscribe", { method: "POST", body: payload });
+            const jobId = job?.job_id;
+            if (!jobId) {
+              throw new Error("Server did not return a subscribe job ID.");
+            }
+
+            while (job?.status?.state === "running") {
+              const prog = job.status.progress;
+              if (prog) {
+                lastProgress = prog;
+                if (SUBSCRIBE_STAGE_ORDER.includes(prog.stage)) {
+                  lastStage = prog.stage;
+                }
+                renderSubscribeProgress(prog, { fallbackStage: lastStage });
+              }
+              await delayMs(SUBSCRIBE_POLL_MS);
+              job = await api(`/api/feeds/subscribe/${encodeURIComponent(jobId)}`);
+            }
+
+            if (job?.status?.state === "failed") {
+              if (job.status.progress) {
+                lastProgress = job.status.progress;
+              }
+              throw new Error(job.status.error || "Failed to subscribe to feed.");
+            }
+
+            if (job?.status?.state === "completed") {
+              const prog = job.status.progress || {
+                stage: "completed",
+                percent: 100,
+                current: null,
+                total: null,
+                detail: "Subscribed",
+              };
+              lastProgress = prog;
+              renderSubscribeProgress(prog, { isComplete: true });
+              lastRedirect = job.redirect_url || lastRedirect;
+            }
           }
+
+          await delayMs(SUBSCRIBE_POLL_MS);
+          setSubscribeCloseLocked(false);
           flushPendingReads({ keepalive: true });
           window.location.assign(
             selected.length === 1 ? lastRedirect : folderId ? `/stream/folder/${folderId}` : "/"
           );
         } catch (err) {
-          showFormError(err2, err.message);
-        } finally {
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = "Subscribe";
-          }
+          const message = err?.message || "Failed to subscribe to feed.";
+          setSubscribeCloseLocked(false);
+          renderSubscribeProgress(
+            {
+              stage: "failed",
+              percent: lastProgress.percent,
+              current: lastProgress.current,
+              total: lastProgress.total,
+              detail: message,
+            },
+            { isFailed: true, fallbackStage: lastStage }
+          );
+          showFormError(err3, message);
+          if (progActions) progActions.hidden = false;
         }
       });
     }

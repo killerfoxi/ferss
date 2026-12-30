@@ -1,8 +1,8 @@
 //! High-level application service coordinating discovery, fetching, ingestion, and background polling.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use thiserror::Error;
@@ -20,7 +20,8 @@ use crate::discovery::{DiscoverFeedsError, DiscoveredFeed, discover_feeds};
 use crate::domain::{
     ClassifierStatus, EntryId, Feed, FeedId, FeedTitle, FeedUpdate, FeedUrl, FilterState, FolderId,
     FullTextMode, NewFeed, PollSuccess, PruneStats, ReapplyTriageStats, RetentionPolicy,
-    StreamEntry, UnixMillis,
+    StreamEntry, SubscribeFailureKind, SubscribeJobId, SubscribeJobSnapshot, SubscribeJobStatus,
+    SubscribeProgress, SubscribeStage, UnixMillis,
 };
 use crate::fetch::{
     BuildHttpClientError, FeedFetchOutcome, FeedHttpClient, FeedHttpClientConfig, FetchPageError,
@@ -31,6 +32,14 @@ use crate::triage::{TriageEngine, TriageInput};
 
 const MAX_DUE_BATCH: u32 = 256;
 const POLL_TICK_CAP: Duration = Duration::from_secs(60);
+const SUBSCRIBE_JOB_TTL: Duration = Duration::from_secs(300);
+const MAX_FINISHED_SUBSCRIBE_JOBS: usize = 32;
+
+#[derive(Debug)]
+struct SubscribeJobEntry {
+    snapshot: SubscribeJobSnapshot,
+    updated_at: Instant,
+}
 
 /// Result of subscribing to a feed and immediately performing its initial refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +233,7 @@ pub struct ReaderService {
     retention: RetentionPolicy,
     triage: Arc<TriageEngine>,
     refresh_status: Mutex<RefreshJobStatus>,
+    subscribe_jobs: Mutex<HashMap<SubscribeJobId, SubscribeJobEntry>>,
 }
 
 impl ReaderService {
@@ -242,6 +252,7 @@ impl ReaderService {
             retention,
             triage: Arc::new(TriageEngine::tier0_only()),
             refresh_status: Mutex::new(RefreshJobStatus::Idle),
+            subscribe_jobs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -306,6 +317,34 @@ impl ReaderService {
         folder_id: Option<FolderId>,
         full_text_mode: FullTextMode,
     ) -> Result<SubscribeOutcome, SubscribeError> {
+        self.subscribe_with_progress(url, custom_title, folder_id, full_text_mode, |_| {})
+            .await
+    }
+
+    /// Subscribes to `url`, runs its initial fetch, and reports monotonic [`SubscribeProgress`]
+    /// updates to `on_progress`.
+    ///
+    /// # Errors
+    /// Returns [`SubscribeError`] if creating the subscription or persisting initial poll state fails.
+    pub async fn subscribe_with_progress<F>(
+        &self,
+        url: FeedUrl,
+        custom_title: Option<FeedTitle>,
+        folder_id: Option<FolderId>,
+        full_text_mode: FullTextMode,
+        mut on_progress: F,
+    ) -> Result<SubscribeOutcome, SubscribeError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::Saving,
+            percent: 5,
+            current: None,
+            total: None,
+            detail: "Saving feed subscription…".to_owned(),
+        });
+
         let title =
             FeedTitle::from_optional_or_url(custom_title.as_ref().map(FeedTitle::as_str), &url);
         let feed = self
@@ -336,17 +375,171 @@ impl ReaderService {
                 .await?;
         }
 
-        let refresh = self.refresh_feed(feed.id).await?;
+        let refresh = self
+            .refresh_feed_with_progress(feed.id, &mut on_progress)
+            .await?;
         let updated_feed = self
             .store
             .feed(feed.id)
             .await
             .map_err(RefreshFeedError::from)?
             .unwrap_or(feed);
+
+        let completed_detail = match &refresh.status {
+            RefreshStatus::Updated { entries_added, .. } => {
+                format_subscribed_detail(*entries_added)
+            }
+            RefreshStatus::NotModified { .. } => "Subscribed — feed is up to date".to_owned(),
+            RefreshStatus::Failed { error, .. } => {
+                format!("Subscribed (initial fetch failed: {error})")
+            }
+        };
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::Completed,
+            percent: 100,
+            current: None,
+            total: None,
+            detail: completed_detail,
+        });
+
         Ok(SubscribeOutcome {
             feed: updated_feed,
             refresh,
         })
+    }
+
+    /// Starts subscribing to `url` on a background Tokio task and returns its initial job snapshot.
+    #[must_use]
+    pub fn start_subscribe_job(
+        self: &Arc<Self>,
+        url: FeedUrl,
+        custom_title: Option<FeedTitle>,
+        folder_id: Option<FolderId>,
+        full_text_mode: FullTextMode,
+    ) -> SubscribeJobSnapshot {
+        let job_id = SubscribeJobId::new();
+        let initial_progress = SubscribeProgress {
+            stage: SubscribeStage::Saving,
+            percent: 5,
+            current: None,
+            total: None,
+            detail: "Saving feed subscription…".to_owned(),
+        };
+        let snapshot = SubscribeJobSnapshot {
+            job_id,
+            status: SubscribeJobStatus::Running {
+                progress: initial_progress,
+            },
+        };
+        self.record_subscribe_job(snapshot.clone());
+
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let service_for_progress = Arc::clone(&service);
+            let result = service
+                .subscribe_with_progress(url, custom_title, folder_id, full_text_mode, |progress| {
+                    // Avoid exposing a transient Running/Completed pair before the terminal state lands.
+                    if progress.stage == SubscribeStage::Completed {
+                        return;
+                    }
+                    service_for_progress.record_subscribe_job(SubscribeJobSnapshot {
+                        job_id,
+                        status: SubscribeJobStatus::Running { progress },
+                    });
+                })
+                .await;
+
+            let terminal_status = match result {
+                Ok(outcome) => {
+                    let (entries_added, full_text_extracted, fetch_error) =
+                        match outcome.refresh.status {
+                            RefreshStatus::Updated {
+                                entries_added,
+                                full_text_extracted,
+                                ..
+                            } => (entries_added, full_text_extracted, None),
+                            RefreshStatus::NotModified { .. } => (0, 0, None),
+                            RefreshStatus::Failed { error, .. } => (0, 0, Some(error)),
+                        };
+                    let detail = fetch_error.as_ref().map_or_else(
+                        || format_subscribed_detail(entries_added),
+                        |error| format!("Subscribed (initial fetch failed: {error})"),
+                    );
+                    SubscribeJobStatus::Completed {
+                        feed: Box::new(outcome.feed),
+                        entries_added,
+                        full_text_extracted,
+                        fetch_error,
+                        progress: SubscribeProgress {
+                            stage: SubscribeStage::Completed,
+                            percent: 100,
+                            current: None,
+                            total: None,
+                            detail,
+                        },
+                    }
+                }
+                Err(err) => {
+                    let error = err.to_string();
+                    let kind = classify_subscribe_error(&err);
+                    let last_percent =
+                        service
+                            .subscribe_job_status(job_id)
+                            .map_or(5, |snap| match snap.status {
+                                SubscribeJobStatus::Running { progress }
+                                | SubscribeJobStatus::Completed { progress, .. }
+                                | SubscribeJobStatus::Failed { progress, .. } => progress.percent,
+                            });
+                    SubscribeJobStatus::Failed {
+                        progress: SubscribeProgress {
+                            stage: SubscribeStage::Failed,
+                            percent: last_percent,
+                            current: None,
+                            total: None,
+                            detail: error.clone(),
+                        },
+                        error,
+                        kind,
+                    }
+                }
+            };
+            service.triage.maybe_unload_idle();
+            service.record_subscribe_job(SubscribeJobSnapshot {
+                job_id,
+                status: terminal_status,
+            });
+        });
+
+        snapshot
+    }
+
+    /// Returns the latest snapshot for a background subscribe job, if still retained.
+    #[must_use]
+    pub fn subscribe_job_status(&self, job_id: SubscribeJobId) -> Option<SubscribeJobSnapshot> {
+        let mut jobs = self
+            .subscribe_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_subscribe_jobs(&mut jobs, Instant::now());
+        jobs.get(&job_id).map(|entry| entry.snapshot.clone())
+    }
+
+    fn record_subscribe_job(&self, snapshot: SubscribeJobSnapshot) {
+        let now = Instant::now();
+        let job_id = snapshot.job_id;
+        let entry = SubscribeJobEntry {
+            snapshot,
+            updated_at: now,
+        };
+        store_subscribe_job(
+            &mut self
+                .subscribe_jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            job_id,
+            entry,
+            now,
+        );
     }
 
     /// Immediately refreshes a single feed, bypassing backoff schedules.
@@ -357,6 +550,18 @@ impl ReaderService {
     /// # Errors
     /// Returns [`RefreshFeedError`] if the feed is missing or database persistence fails.
     pub async fn refresh_feed(&self, feed_id: FeedId) -> Result<RefreshOutcome, RefreshFeedError> {
+        let mut noop = |_| {};
+        self.refresh_feed_with_progress(feed_id, &mut noop).await
+    }
+
+    async fn refresh_feed_with_progress<F>(
+        &self,
+        feed_id: FeedId,
+        on_progress: &mut F,
+    ) -> Result<RefreshOutcome, RefreshFeedError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
         let feed = self
             .store
             .feed(feed_id)
@@ -366,6 +571,14 @@ impl ReaderService {
         let base_interval = feed
             .poll_interval_secs
             .map_or(self.poller_config.default_interval, Duration::from_secs);
+
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::Fetching,
+            percent: 15,
+            current: None,
+            total: None,
+            detail: "Fetching feed…".to_owned(),
+        });
 
         let fetch_result = self
             .client
@@ -429,19 +642,31 @@ impl ReaderService {
                 })
             }
             FeedFetchOutcome::Updated(fetched) => {
-                self.handle_updated_feed(&feed, fetched, base_interval, now)
+                self.handle_updated_feed(&feed, fetched, base_interval, now, on_progress)
                     .await
             }
         }
     }
 
-    async fn handle_updated_feed(
+    async fn handle_updated_feed<F>(
         &self,
         feed: &Feed,
         fetched: FetchedFeed,
         base_interval: Duration,
         now: UnixMillis,
-    ) -> Result<RefreshOutcome, RefreshFeedError> {
+        on_progress: &mut F,
+    ) -> Result<RefreshOutcome, RefreshFeedError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::Parsing,
+            percent: 28,
+            current: None,
+            total: None,
+            detail: "Parsing feed entries…".to_owned(),
+        });
+
         let redirected_to = self
             .apply_permanent_redirect(feed, fetched.permanent_redirect, now)
             .await?;
@@ -470,16 +695,28 @@ impl ReaderService {
             )
             .await?;
 
-        let inserted_ids = self.ingest_new_entries(feed.id, parsed.entries).await?;
+        let fetches_on_poll = feed.full_text_mode.fetches_on_poll();
+        let inserted_ids = self
+            .ingest_new_entries(feed.id, parsed.entries, fetches_on_poll, on_progress)
+            .await?;
         let entries_added = inserted_ids.len();
 
         let mut full_text_extracted = 0usize;
-        if feed.full_text_mode.fetches_on_poll() {
-            for entry_id in inserted_ids {
+        if fetches_on_poll && !inserted_ids.is_empty() {
+            let total = inserted_ids.len();
+            for (idx, entry_id) in inserted_ids.into_iter().enumerate() {
                 // Best-effort auto-extraction: individual article errors must not fail the feed poll.
                 if self.fetch_entry_full_text(entry_id).await.is_ok() {
                     full_text_extracted = full_text_extracted.saturating_add(1);
                 }
+                let current = idx + 1;
+                on_progress(SubscribeProgress {
+                    stage: SubscribeStage::ExtractingFullText,
+                    percent: scale_progress_percent(current, total, 78, 98),
+                    current: Some(current),
+                    total: Some(total),
+                    detail: format!("Extracting full articles ({current} / {total})…"),
+                });
             }
         }
 
@@ -512,11 +749,16 @@ impl ReaderService {
         })
     }
 
-    async fn ingest_new_entries(
+    async fn ingest_new_entries<F>(
         &self,
         feed_id: FeedId,
         parsed_entries: Vec<crate::fetch::ParsedEntry>,
-    ) -> Result<Vec<EntryId>, RefreshFeedError> {
+        fetches_on_poll: bool,
+        on_progress: &mut F,
+    ) -> Result<Vec<EntryId>, RefreshFeedError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
         let mut seen_in_payload = HashSet::with_capacity(parsed_entries.len());
         let candidates: Vec<_> = parsed_entries
             .into_iter()
@@ -533,13 +775,24 @@ impl ReaderService {
             .filter(|entry| !already_seen.contains(&entry.entry_uid))
             .collect();
 
+        let saving_percent = if fetches_on_poll { 75 } else { 92 };
         if unseen.is_empty() {
+            on_progress(SubscribeProgress {
+                stage: SubscribeStage::SavingEntries,
+                percent: saving_percent,
+                current: None,
+                total: None,
+                detail: "No new entries to save".to_owned(),
+            });
             return Ok(Vec::new());
         }
 
         let rules = self.store.list_triage_rules().await?;
-        let mut triaged_entries = Vec::with_capacity(unseen.len());
-        for new_entry in unseen {
+        let has_enabled_rules = rules.iter().any(|rule| rule.enabled);
+        let classify_end = if fetches_on_poll { 72 } else { 88 };
+        let total = unseen.len();
+        let mut triaged_entries = Vec::with_capacity(total);
+        for (idx, new_entry) in unseen.into_iter().enumerate() {
             let decision = self
                 .triage
                 .classify(
@@ -553,7 +806,28 @@ impl ReaderService {
                 )
                 .await;
             triaged_entries.push((new_entry, decision));
+
+            if has_enabled_rules {
+                let current = idx + 1;
+                on_progress(SubscribeProgress {
+                    stage: SubscribeStage::Classifying,
+                    percent: scale_progress_percent(current, total, 30, classify_end),
+                    current: Some(current),
+                    total: Some(total),
+                    detail: format!("Applying filter rules ({current} / {total})…"),
+                });
+            }
         }
+
+        let noun = if total == 1 { "entry" } else { "entries" };
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::SavingEntries,
+            percent: saving_percent,
+            current: None,
+            total: None,
+            detail: format!("Saving {total} new {noun}…"),
+        });
+
         Ok(self.store.ingest_triaged_entries(&triaged_entries).await?)
     }
 
@@ -880,5 +1154,74 @@ impl ReaderService {
                 }
             }
         })
+    }
+}
+
+fn format_subscribed_detail(entries_added: usize) -> String {
+    let noun = if entries_added == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    format!("Subscribed — {entries_added} {noun} added")
+}
+
+const fn classify_subscribe_error(err: &SubscribeError) -> SubscribeFailureKind {
+    match err {
+        SubscribeError::Store(SubscribeFeedError::AlreadySubscribed { .. }) => {
+            SubscribeFailureKind::Conflict
+        }
+        SubscribeError::Store(SubscribeFeedError::FolderNotFound { .. }) => {
+            SubscribeFailureKind::NotFound
+        }
+        SubscribeError::Store(_) | SubscribeError::CustomTitle(_) | SubscribeError::Refresh(_) => {
+            SubscribeFailureKind::Internal
+        }
+    }
+}
+
+fn scale_progress_percent(current: usize, total: usize, start: u8, end: u8) -> u8 {
+    if total == 0 {
+        return end;
+    }
+    let span = u64::from(end.saturating_sub(start));
+    let cur = u64::try_from(current.min(total)).unwrap_or(u64::MAX);
+    let tot = u64::try_from(total).unwrap_or(u64::MAX).max(1);
+    let delta = span.saturating_mul(cur) / tot;
+    u8::try_from(u64::from(start).saturating_add(delta)).unwrap_or(end)
+}
+
+fn store_subscribe_job(
+    jobs: &mut HashMap<SubscribeJobId, SubscribeJobEntry>,
+    job_id: SubscribeJobId,
+    entry: SubscribeJobEntry,
+    now: Instant,
+) {
+    jobs.insert(job_id, entry);
+    prune_subscribe_jobs(jobs, now);
+}
+
+fn prune_subscribe_jobs(jobs: &mut HashMap<SubscribeJobId, SubscribeJobEntry>, now: Instant) {
+    jobs.retain(|_, entry| {
+        let is_finished = !matches!(entry.snapshot.status, SubscribeJobStatus::Running { .. });
+        !is_finished || now.saturating_duration_since(entry.updated_at) <= SUBSCRIBE_JOB_TTL
+    });
+    let finished_count = jobs
+        .values()
+        .filter(|entry| !matches!(entry.snapshot.status, SubscribeJobStatus::Running { .. }))
+        .count();
+    if finished_count > MAX_FINISHED_SUBSCRIBE_JOBS {
+        let to_remove = finished_count - MAX_FINISHED_SUBSCRIBE_JOBS;
+        let mut finished_keys: Vec<_> = jobs
+            .iter()
+            .filter(|(_, entry)| {
+                !matches!(entry.snapshot.status, SubscribeJobStatus::Running { .. })
+            })
+            .map(|(id, entry)| (*id, entry.updated_at))
+            .collect();
+        finished_keys.sort_by_key(|(_, updated_at)| *updated_at);
+        for (id, _) in finished_keys.into_iter().take(to_remove) {
+            jobs.remove(&id);
+        }
     }
 }

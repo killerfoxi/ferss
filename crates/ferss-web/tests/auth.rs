@@ -391,3 +391,50 @@ async fn logout_accepts_csrf_header_without_form_body() {
         Some("/login")
     );
 }
+
+#[tokio::test]
+async fn async_subscribe_endpoint_requires_csrf_token() {
+    let app = authed_app("secret").await;
+    let (_, login_headers, _) =
+        send_req(&app, form_request("/login", "password=secret&next=/", None)).await;
+    let cookie = extract_cookie_pair(&login_headers);
+
+    let Ok(home_req) = Request::builder()
+        .uri("/")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+    else {
+        panic!("request should build");
+    };
+    let (_, _, html) = send_req(&app, home_req).await;
+    let csrf_token = extract_csrf_meta(&html);
+
+    let Ok(sub_no_csrf) = Request::builder()
+        .method(Method::POST)
+        .uri("/api/feeds/subscribe")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "url": "https://example.com/feed.xml" }).to_string(),
+        ))
+    else {
+        panic!("request should build");
+    };
+    let (status, _, _) = send_req(&app, sub_no_csrf).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let Ok(sub_with_csrf_invalid) = Request::builder()
+        .method(Method::POST)
+        .uri("/api/feeds/subscribe")
+        .header(header::COOKIE, &cookie)
+        .header("x-csrf-token", &csrf_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "url": "javascript:alert(1)" }).to_string(),
+        ))
+    else {
+        panic!("request should build");
+    };
+    let (status, _, _) = send_req(&app, sub_with_csrf_invalid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

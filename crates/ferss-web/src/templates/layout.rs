@@ -543,6 +543,10 @@ fn subscribe_modal(summary: &SidebarSummary) -> Html {
                             placeholder="https://example.com or example.com/feed.xml"
                             autocomplete="off"
                             required;
+                        div #discover-progress.discover-progress hidden aria-live="polite" {
+                            span.css-spinner aria-hidden="true" {}
+                            span { "Checking page for RSS, Atom, and JSON feeds…" }
+                        }
                         div #subscribe-error.form-error hidden role="alert" {}
                         div.modal-footer {
                             button.btn type="button" data-close-modal { "Cancel" }
@@ -590,6 +594,51 @@ fn subscribe_modal(summary: &SidebarSummary) -> Html {
                         }
                     }
                 }
+
+                (subscribe_progress_step())
+            }
+        }
+    }
+}
+
+fn subscribe_progress_step() -> Html {
+    const STAGES: &[(&str, &str)] = &[
+        ("saving", "Save subscription"),
+        ("fetching", "Fetch feed"),
+        ("parsing", "Parse entries"),
+        ("classifying", "Apply filter rules"),
+        ("saving_entries", "Save entries"),
+        ("extracting_full_text", "Extract full articles"),
+    ];
+
+    html! {
+        div #subscribe-step-progress.modal-body hidden {
+            p #subscribe-progress-feed-label.progress-feed-label {}
+            div.progress-ring-wrap {
+                div #subscribe-progress-ring.progress-ring
+                    role="progressbar"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow="0"
+                {
+                    div.progress-ring-inner {
+                        span #subscribe-progress-percent.progress-ring-percent { "0%" }
+                    }
+                }
+            }
+            p #subscribe-progress-detail.progress-detail aria-live="polite" { "Preparing…" }
+            ol #subscribe-progress-steps.progress-steps {
+                @for (stage, label) in STAGES {
+                    li.progress-step.is-pending data-stage=(*stage) {
+                        span.progress-step-icon aria-hidden="true" { "○" }
+                        span.progress-step-label { (*label) }
+                        span.progress-step-count {}
+                    }
+                }
+            }
+            div #subscribe-progress-error.form-error hidden role="alert" {}
+            div #subscribe-progress-actions.modal-footer hidden {
+                button #btn-subscribe-progress-back.btn type="button" { "← Back" }
             }
         }
     }
