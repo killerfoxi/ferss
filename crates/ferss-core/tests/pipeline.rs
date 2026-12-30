@@ -1,13 +1,16 @@
 //! End-to-end Milestone 2 integration tests against an in-process HTTP server.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferss_core::{
-    ArticleUrl, FeedFormat, FeedHttpClient, FeedHttpClientConfig, FeedTitle, FeedUrl, FullTextMode,
-    PollerConfig, ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, SearchQuery,
-    SortOrder, Store, StreamQuery, StreamScope, UnixMillis,
+    ArticleUrl, ClassifierStatus, ConfidenceScore, FeedFormat, FeedHttpClient,
+    FeedHttpClientConfig, FeedTitle, FeedUrl, FullTextMode, NewTriageRule, PollerConfig,
+    ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, RulePattern, SearchQuery,
+    SemanticScoreError, SemanticScoreFuture, SemanticScorer, SortOrder, Store, StreamQuery,
+    StreamScope, TriageAction, TriageEngine, TriageMatcher, UnixMillis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -566,4 +569,103 @@ async fn background_tasks_exit_cleanly_on_shutdown_signal() {
     if let Ok(joined) = res {
         assert!(joined.is_ok());
     }
+}
+
+#[derive(Debug)]
+struct CountingSemanticScorer {
+    calls: AtomicUsize,
+}
+
+impl SemanticScorer for CountingSemanticScorer {
+    fn status(&self) -> ClassifierStatus {
+        ClassifierStatus::LocalCpu {
+            model: "counting-encoder".to_owned(),
+        }
+    }
+
+    fn score_criteria<'a>(
+        &'a self,
+        _text: &'a str,
+        criteria: &'a [&'a str],
+    ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let score = ConfidenceScore::new(0.85).unwrap_or_default();
+        let scores = vec![score; criteria.len()];
+        Box::pin(async move { Ok(scores) })
+    }
+}
+
+#[tokio::test]
+async fn refresh_skips_semantic_triage_for_already_seen_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Dedup Feed</title>
+        <item><guid>d1</guid><title>First Post</title><description>Body one</description></item>
+        <item><guid>d2</guid><title>Second Post</title><description>Body two</description></item>
+        <item><guid>d1</guid><title>First Post Duplicate</title><description>Dup</description></item>
+    </channel></rss>"#;
+    let server = MockServer::start(move |_| MockResponse::ok("application/rss+xml", rss)).await;
+
+    let store = Arc::new(Store::open_in_memory().await?);
+    let scorer = Arc::new(CountingSemanticScorer {
+        calls: AtomicUsize::new(0),
+    });
+    let triage = Arc::new(TriageEngine::with_semantic_scorer(
+        Arc::clone(&scorer) as Arc<dyn SemanticScorer>
+    ));
+    let client = FeedHttpClient::new(FeedHttpClientConfig {
+        user_agent: "ferss-test/0.1".to_owned(),
+        timeout: Duration::from_secs(5),
+        max_body_bytes: 1024 * 1024,
+        max_redirects: 5,
+    })?;
+    let service = ReaderService::new(
+        store,
+        client,
+        PollerConfig::default(),
+        RetentionPolicy::default(),
+    )
+    .with_triage(triage);
+
+    service
+        .store()
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: None,
+                name: RulePattern::parse("Tech")?,
+                action: TriageAction::Highlight,
+                matcher: TriageMatcher::Semantic {
+                    criterion: RulePattern::parse("technology")?,
+                    threshold: ConfidenceScore::new(0.70)?,
+                },
+                enabled: true,
+            },
+            UnixMillis::now(),
+        )
+        .await?;
+
+    let feed_url = FeedUrl::parse(&server.url("/feed.xml"))?;
+    let sub = service
+        .subscribe(feed_url, None, None, FullTextMode::Manual)
+        .await?;
+    assert!(matches!(
+        sub.refresh.status,
+        RefreshStatus::Updated {
+            entries_added: 2,
+            ..
+        }
+    ));
+    // Only the 2 unique entries should be classified (not the intra-payload duplicate).
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+
+    // Second HTTP 200 refresh with unchanged entries must invoke the scorer 0 additional times.
+    let second = service.refresh_feed(sub.feed.id).await?;
+    assert!(matches!(
+        second.status,
+        RefreshStatus::Updated {
+            entries_added: 0,
+            ..
+        }
+    ));
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 2);
+    Ok(())
 }

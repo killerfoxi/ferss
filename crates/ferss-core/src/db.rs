@@ -11,6 +11,7 @@ mod triage;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -25,8 +26,8 @@ use crate::search::{OpenSearchIndexError, SearchIndex};
 
 pub use admin::{ClearEntriesError, PurgeFeedError, StoreStatsError};
 pub use entries::{
-    IngestEntriesError, MarkAllReadError, PruneError, QueryStreamError, SaveFullTextError,
-    SearchEntriesError, SetEntriesReadError,
+    FilterSeenEntriesError, IngestEntriesError, MarkAllReadError, PruneError, QueryStreamError,
+    SaveFullTextError, SearchEntriesError, SetEntriesReadError,
 };
 pub use feeds::{
     ListFeedsError, RecordPollError, SubscribeFeedError, UnsubscribeFeedError, UpdateFeedError,
@@ -100,7 +101,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     device_id: DeviceId,
     clock: HlcClock,
-    search: SearchIndex,
+    search: Arc<SearchIndex>,
 }
 
 impl fmt::Debug for Store {
@@ -161,7 +162,7 @@ impl Store {
             conn: Mutex::new(conn),
             device_id,
             clock,
-            search,
+            search: Arc::new(search),
         })
     }
 

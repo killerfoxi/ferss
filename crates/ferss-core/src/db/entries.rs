@@ -12,7 +12,9 @@ use crate::domain::{
     SanitizedHtml, SearchHit, SearchQuery, SortOrder, StreamEntry, StreamQuery, StreamScope,
     SyncEntityType, SyncOp, TriageDecision, UnixMillis,
 };
-use crate::search::{DeleteEntriesError, IndexEntriesError, QuerySearchIndexError, SearchDocument};
+use crate::search::{
+    DeleteEntriesError, IndexEntriesError, OwnedSearchDocument, QuerySearchIndexError,
+};
 
 use super::{
     AppendSyncEventError, RowDecodeError, Store, append_sync_event, opt_text_param,
@@ -21,6 +23,17 @@ use super::{
 
 const SECS_PER_DAY: u64 = 86_400;
 const SEARCH_MIN_BATCH: usize = 200;
+
+/// Error returned when checking which entry UIDs have already been seen or ingested.
+#[derive(Debug, Error)]
+pub enum FilterSeenEntriesError {
+    /// Database query failed.
+    #[error("failed to check existing entry UIDs")]
+    Database(#[from] turso::Error),
+    /// Row decoding failed.
+    #[error(transparent)]
+    Decode(#[from] RowDecodeError),
+}
 
 /// Error returned when ingesting feed entries fails.
 #[derive(Debug, Error)]
@@ -124,6 +137,55 @@ pub enum SearchEntriesError {
 }
 
 impl Store {
+    /// Returns the subset of `uids` that already exist in `entries` or `seen_entry_uids`.
+    ///
+    /// Used before triage classification so feed refreshes never run semantic ML inference on
+    /// duplicate or previously pruned items.
+    ///
+    /// # Errors
+    /// Returns [`FilterSeenEntriesError`] if querying or decoding entry UIDs fails.
+    pub async fn filter_seen_entry_uids(
+        &self,
+        uids: &[EntryUid],
+    ) -> Result<HashSet<EntryUid>, FilterSeenEntriesError> {
+        if uids.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let conn = self.conn.lock().await;
+        let mut seen = HashSet::new();
+        for chunk in uids.chunks(100) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let entries_sql =
+                format!("SELECT entry_uid FROM entries WHERE entry_uid IN ({placeholders})");
+            let tombstone_sql = format!(
+                "SELECT entry_uid FROM seen_entry_uids WHERE entry_uid IN ({placeholders})"
+            );
+            let params: Vec<Value> = chunk
+                .iter()
+                .map(|uid| Value::Text(uid.as_str().to_owned()))
+                .collect();
+
+            for sql in [&entries_sql, &tombstone_sql] {
+                let mut rows = conn.query(sql, params_from_iter(params.clone())).await?;
+                while let Some(row) = rows.next().await? {
+                    let raw = rows::text(&row, 0, "entry_uid")?;
+                    let parsed = raw.parse::<EntryUid>().map_err(|source| {
+                        RowDecodeError::InvalidEntryUid {
+                            column: "entry_uid",
+                            source,
+                        }
+                    })?;
+                    seen.insert(parsed);
+                }
+            }
+        }
+        drop(conn);
+        Ok(seen)
+    }
+
     /// Inserts new entries while skipping any `entry_uid` already present in `entries` or
     /// `seen_entry_uids`, and indexes newly inserted entries in Tantivy.
     ///
@@ -208,12 +270,12 @@ impl Store {
             }
 
             inserted_ids.push(entry_id);
-            docs_to_index.push(SearchDocument {
+            docs_to_index.push(OwnedSearchDocument {
                 entry_id,
                 feed_id: entry.feed_id,
-                title: &entry.title,
-                plain_text: &entry.plain_text,
-                author: entry.author.as_deref(),
+                title: entry.title.clone(),
+                plain_text: entry.plain_text.clone(),
+                author: entry.author.clone(),
             });
         }
 
@@ -221,7 +283,7 @@ impl Store {
         drop(conn);
 
         if !docs_to_index.is_empty() {
-            self.search.upsert_entries(&docs_to_index)?;
+            self.search.upsert_owned_async(docs_to_index).await?;
         }
 
         Ok(inserted_ids)
@@ -598,13 +660,15 @@ impl Store {
         tx.commit().await?;
         drop(conn);
 
-        self.search.upsert_entries(&[SearchDocument {
-            entry_id,
-            feed_id,
-            title: &title,
-            plain_text,
-            author: author.as_deref(),
-        }])?;
+        self.search
+            .upsert_owned_async(vec![OwnedSearchDocument {
+                entry_id,
+                feed_id,
+                title,
+                plain_text: plain_text.to_owned(),
+                author,
+            }])
+            .await?;
         Ok(())
     }
 
@@ -682,9 +746,10 @@ impl Store {
         tx.commit().await?;
         drop(conn);
 
-        self.search.delete_entries(&pruned_ids)?;
+        let pruned_ids_len = pruned_ids.len();
+        self.search.delete_entries_async(pruned_ids).await?;
         Ok(PruneStats {
-            entries_pruned: u64::try_from(pruned_ids.len()).unwrap_or(u64::MAX),
+            entries_pruned: u64::try_from(pruned_ids_len).unwrap_or(u64::MAX),
         })
     }
 
@@ -705,9 +770,13 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let conn = self.conn.lock().await;
-        let last_visit_at = read_meta_millis(&conn, "last_visit_at").await?;
-        let feed_ids = active_feed_ids_for_scope(&conn, scope).await?;
+        let (last_visit_at, feed_ids) = {
+            let conn = self.conn.lock().await;
+            let last_visit_at = read_meta_millis(&conn, "last_visit_at").await?;
+            let feed_ids = active_feed_ids_for_scope(&conn, scope).await?;
+            drop(conn);
+            (last_visit_at, feed_ids)
+        };
         if feed_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -720,20 +789,26 @@ impl Store {
         loop {
             let raw_hits = self
                 .search
-                .search(query, Some(&feed_ids), batch_size, offset)?;
+                .search_async(query.clone(), Some(feed_ids.clone()), batch_size, offset)
+                .await?;
             if raw_hits.is_empty() {
                 break;
             }
             let raw_len = raw_hits.len();
             let candidate_ids: Vec<EntryId> = raw_hits.iter().map(|h| h.entry_id).collect();
-            let mut hydrated = hydrate_entries_by_id(
-                &conn,
-                &candidate_ids,
-                read_filter,
-                scope == StreamScope::Filtered,
-                last_visit_at,
-            )
-            .await?;
+            let mut hydrated = {
+                let conn = self.conn.lock().await;
+                let res = hydrate_entries_by_id(
+                    &conn,
+                    &candidate_ids,
+                    read_filter,
+                    scope == StreamScope::Filtered,
+                    last_visit_at,
+                )
+                .await?;
+                drop(conn);
+                res
+            };
 
             for raw in raw_hits {
                 if !seen_ids.insert(raw.entry_id) {
@@ -746,7 +821,6 @@ impl Store {
                         snippet_html: raw.snippet_html,
                     });
                     if hits.len() >= target {
-                        drop(conn);
                         return Ok(hits);
                     }
                 }
@@ -758,7 +832,6 @@ impl Store {
             offset = offset.saturating_add(raw_len);
         }
 
-        drop(conn);
         Ok(hits)
     }
 }

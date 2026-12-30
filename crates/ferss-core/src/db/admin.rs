@@ -141,7 +141,7 @@ impl Store {
         tx.commit().await?;
         drop(conn);
 
-        self.search.delete_entries(&deleted_ids)?;
+        self.search.delete_entries_async(deleted_ids).await?;
         Ok(PurgeFeedStats { entries_removed })
     }
 
@@ -171,7 +171,7 @@ impl Store {
         tx.commit().await?;
         drop(conn);
 
-        self.search.clear_all()?;
+        self.search.clear_all_async().await?;
         Ok(ClearEntriesStats { entries_removed })
     }
 }

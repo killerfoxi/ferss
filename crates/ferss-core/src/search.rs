@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
@@ -62,6 +62,35 @@ pub struct SearchDocument<'a> {
     pub author: Option<&'a str>,
 }
 
+/// Owned document payload sent across blocking worker threads into the Tantivy full-text index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSearchDocument {
+    /// Local entry ID used to correlate hits back to `turso`.
+    pub entry_id: EntryId,
+    /// Parent feed ID used for folder/feed scope filtering.
+    pub feed_id: FeedId,
+    /// Entry title.
+    pub title: String,
+    /// Stripped plain text body.
+    pub plain_text: String,
+    /// Optional author name.
+    pub author: Option<String>,
+}
+
+impl OwnedSearchDocument {
+    /// Returns a borrowed [`SearchDocument`] view over this owned payload.
+    #[must_use]
+    pub fn as_borrowed(&self) -> SearchDocument<'_> {
+        SearchDocument {
+            entry_id: self.entry_id,
+            feed_id: self.feed_id,
+            title: &self.title,
+            plain_text: &self.plain_text,
+            author: self.author.as_deref(),
+        }
+    }
+}
+
 /// Unhydrated full-text hit returned by [`SearchIndex::search`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawSearchHit {
@@ -114,6 +143,9 @@ pub enum IndexEntriesError {
     /// Failed to reload the reader after commit.
     #[error("failed to reload search index reader")]
     Reload(#[source] tantivy::TantivyError),
+    /// Blocking worker task panicked or was cancelled.
+    #[error("search index worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Error returned when deleting documents from the search index.
@@ -125,6 +157,9 @@ pub enum DeleteEntriesError {
     /// Failed to reload the reader after deletion.
     #[error("failed to reload search index reader")]
     Reload(#[source] tantivy::TantivyError),
+    /// Blocking worker task panicked or was cancelled.
+    #[error("search index worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Error returned when clearing all documents from the search index.
@@ -139,6 +174,9 @@ pub enum ClearSearchIndexError {
     /// Failed to reload the reader after clearing.
     #[error("failed to reload search index reader")]
     Reload(#[source] tantivy::TantivyError),
+    /// Blocking worker task panicked or was cancelled.
+    #[error("search index worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Error returned when executing a full-text search query.
@@ -159,6 +197,9 @@ pub enum QuerySearchIndexError {
     /// Indexed `entry_id` field was missing from a stored document.
     #[error("search index document is missing entry_id field")]
     MissingEntryId,
+    /// Blocking worker task panicked or was cancelled.
+    #[error("search index worker task failed")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Embedded Tantivy search index supporting both on-disk and in-memory modes.
@@ -255,6 +296,27 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Upserts owned documents on a blocking thread pool worker so async HTTP handlers never
+    /// stall during Tantivy commits or reader reloads.
+    ///
+    /// # Errors
+    /// Returns [`IndexEntriesError`] if committing, reloading, or joining the worker fails.
+    pub async fn upsert_owned_async(
+        self: &Arc<Self>,
+        docs: Vec<OwnedSearchDocument>,
+    ) -> Result<(), IndexEntriesError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let index = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<SearchDocument<'_>> =
+                docs.iter().map(OwnedSearchDocument::as_borrowed).collect();
+            index.upsert_entries(&borrowed)
+        })
+        .await?
+    }
+
     /// Removes the given entries from the search index and commits once.
     ///
     /// # Errors
@@ -280,6 +342,21 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Removes the given entries on a blocking thread pool worker.
+    ///
+    /// # Errors
+    /// Returns [`DeleteEntriesError`] if committing, reloading, or joining the worker fails.
+    pub async fn delete_entries_async(
+        self: &Arc<Self>,
+        entry_ids: Vec<EntryId>,
+    ) -> Result<(), DeleteEntriesError> {
+        if entry_ids.is_empty() {
+            return Ok(());
+        }
+        let index = Arc::clone(self);
+        tokio::task::spawn_blocking(move || index.delete_entries(&entry_ids)).await?
+    }
+
     /// Removes all documents from the search index, commits, and reloads the reader.
     ///
     /// # Errors
@@ -299,6 +376,15 @@ impl SearchIndex {
             .reload()
             .map_err(ClearSearchIndexError::Reload)?;
         Ok(())
+    }
+
+    /// Clears all documents from the search index on a blocking thread pool worker.
+    ///
+    /// # Errors
+    /// Returns [`ClearSearchIndexError`] if clearing, committing, reloading, or joining fails.
+    pub async fn clear_all_async(self: &Arc<Self>) -> Result<(), ClearSearchIndexError> {
+        let index = Arc::clone(self);
+        tokio::task::spawn_blocking(move || index.clear_all()).await?
     }
 
     /// Searches indexed entries with optional feed scope filtering and highlighted snippets.
@@ -388,6 +474,28 @@ impl SearchIndex {
                 })
             })
             .collect()
+    }
+
+    /// Executes a full-text search on a blocking thread pool worker so async HTTP handlers never
+    /// stall on Tantivy I/O or snippet generation.
+    ///
+    /// # Errors
+    /// Returns [`QuerySearchIndexError`] if search execution, snippet generation, or joining fails.
+    pub async fn search_async(
+        self: &Arc<Self>,
+        query: SearchQuery,
+        feed_ids: Option<Vec<FeedId>>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RawSearchHit>, QuerySearchIndexError> {
+        if limit == 0 || matches!(feed_ids.as_deref(), Some([])) {
+            return Ok(Vec::new());
+        }
+        let index = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            index.search(&query, feed_ids.as_deref(), limit, offset)
+        })
+        .await?
     }
 }
 

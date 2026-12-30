@@ -20,8 +20,12 @@ use crate::domain::{
 use crate::triage::models::is_model_installed;
 use crate::triage::{SemanticScoreError, SemanticScoreFuture, SemanticScorer};
 
-/// Maximum sequence length passed to `ModernBERT` zero-shot NLI inference.
+/// Maximum sequence length passed to zero-shot NLI inference.
 const MAX_SEQUENCE_TOKENS: usize = 512;
+
+/// Maximum number of `(premise, hypothesis)` pairs evaluated per forward pass to bound activation
+/// memory inside small containers (e.g., 4 GB RAM without swap).
+const MAX_INFERENCE_BATCH: usize = 4;
 
 /// Concrete compute backend selected by [`probe_device`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,9 +124,9 @@ struct CachedModel {
 /// Embedded `candle` zero-shot NLI scorer supporting `ModernBERT` and `XLM-RoBERTa`
 /// sequence-classification models with lazy load and idle RAM unloading.
 ///
-/// Model weights are loaded safely into memory via [`VarBuilder::from_buffered_safetensors`] on
-/// the first scoring request (never during construction) and dropped automatically once idle for
-/// at least [`LocalMlConfig::idle_unload`].
+/// Model weights are memory-mapped via [`VarBuilder::from_mmaped_safetensors`] on the first
+/// scoring request (never during construction) so large checkpoints avoid a duplicate heap copy,
+/// and dropped automatically once idle for at least [`LocalMlConfig::idle_unload`].
 #[derive(Clone)]
 pub struct ModernBertNliScorer {
     config: LocalMlConfig,
@@ -282,80 +286,10 @@ fn score_batch_blocking(
         };
         let label_indices = cached.label_indices;
 
-        let pairs: Vec<(&str, &str)> = hypotheses
-            .iter()
-            .map(|hypothesis| (premise, hypothesis.as_str()))
-            .collect();
-        let options = EncodeOptions::default()
-            .with_truncation(TruncationParams::new(cached.max_seq_len))
-            .with_padding(PaddingParams::batch_longest().with_pad_id(cached.pad_token_id));
-        let encodings = cached
-            .tokenizer
-            .encode(pairs.as_slice(), &options)
-            .wait()
-            .map_err(|err| SemanticScoreError::Inference {
-                reason: format!("tokenization failed: {err}"),
-            })?;
-
-        if encodings.len() != hypotheses.len() {
-            return Err(SemanticScoreError::LengthMismatch {
-                expected: hypotheses.len(),
-                actual: encodings.len(),
-            });
+        let mut probabilities = Vec::with_capacity(hypotheses.len());
+        for chunk in hypotheses.chunks(MAX_INFERENCE_BATCH) {
+            probabilities.extend(score_chunk_blocking(cached, device, premise, chunk)?);
         }
-
-        let seq_len = encodings.first().map_or(0, tokenizers::Encoding::len);
-        if seq_len == 0 {
-            return Err(SemanticScoreError::Inference {
-                reason: "tokenizer produced empty sequences".to_owned(),
-            });
-        }
-        let batch_size = encodings.len();
-        let mut flat_ids = Vec::with_capacity(batch_size.saturating_mul(seq_len));
-        let mut flat_mask = Vec::with_capacity(batch_size.saturating_mul(seq_len));
-        for encoding in &encodings {
-            if encoding.len() != seq_len {
-                return Err(SemanticScoreError::Inference {
-                    reason: format!(
-                        "inconsistent padded sequence length: expected {seq_len}, got {}",
-                        encoding.len()
-                    ),
-                });
-            }
-            flat_ids.extend_from_slice(encoding.ids());
-            match encoding.attention_mask() {
-                Some(mask) => flat_mask.extend(mask.iter().map(|&bit| u32::from(bit))),
-                None => flat_mask.extend(std::iter::repeat_n(1_u32, seq_len)),
-            }
-        }
-
-        let input_ids = Tensor::from_vec(flat_ids, (batch_size, seq_len), device)
-            .map_err(|err| candle_err(&err))?;
-        let attention_mask = Tensor::from_vec(flat_mask, (batch_size, seq_len), device)
-            .map_err(|err| candle_err(&err))?;
-
-        let probabilities = match &cached.model {
-            SequenceClassifierModel::ModernBert(model) => {
-                // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1
-                // already applies softmax over the label dimension.
-                model
-                    .forward(&input_ids, &attention_mask)
-                    .map_err(|err| candle_err(&err))?
-                    .to_vec2::<f32>()
-                    .map_err(|err| candle_err(&err))?
-            }
-            SequenceClassifierModel::XlmRoberta(model) => {
-                let token_type_ids = Tensor::zeros((batch_size, seq_len), DType::U32, device)
-                    .map_err(|err| candle_err(&err))?;
-                let logits = model
-                    .forward(&input_ids, &attention_mask, &token_type_ids)
-                    .map_err(|err| candle_err(&err))?;
-                softmax_last_dim(&logits)
-                    .map_err(|err| candle_err(&err))?
-                    .to_vec2::<f32>()
-                    .map_err(|err| candle_err(&err))?
-            }
-        };
         cached.last_used = Instant::now();
         drop(guard);
         (probabilities, label_indices)
@@ -372,6 +306,88 @@ fn score_batch_blocking(
         .iter()
         .map(|row| entailment_probability(row, label_indices))
         .collect()
+}
+
+fn score_chunk_blocking(
+    cached: &CachedModel,
+    device: &Device,
+    premise: &str,
+    hypotheses: &[String],
+) -> Result<Vec<Vec<f32>>, SemanticScoreError> {
+    let pairs: Vec<(&str, &str)> = hypotheses
+        .iter()
+        .map(|hypothesis| (premise, hypothesis.as_str()))
+        .collect();
+    let options = EncodeOptions::default()
+        .with_truncation(TruncationParams::new(cached.max_seq_len))
+        .with_padding(PaddingParams::batch_longest().with_pad_id(cached.pad_token_id));
+    let encodings = cached
+        .tokenizer
+        .encode(pairs.as_slice(), &options)
+        .wait()
+        .map_err(|err| SemanticScoreError::Inference {
+            reason: format!("tokenization failed: {err}"),
+        })?;
+
+    if encodings.len() != hypotheses.len() {
+        return Err(SemanticScoreError::LengthMismatch {
+            expected: hypotheses.len(),
+            actual: encodings.len(),
+        });
+    }
+
+    let seq_len = encodings.first().map_or(0, tokenizers::Encoding::len);
+    if seq_len == 0 {
+        return Err(SemanticScoreError::Inference {
+            reason: "tokenizer produced empty sequences".to_owned(),
+        });
+    }
+    let batch_size = encodings.len();
+    let mut flat_ids = Vec::with_capacity(batch_size.saturating_mul(seq_len));
+    let mut flat_mask = Vec::with_capacity(batch_size.saturating_mul(seq_len));
+    for encoding in &encodings {
+        if encoding.len() != seq_len {
+            return Err(SemanticScoreError::Inference {
+                reason: format!(
+                    "inconsistent padded sequence length: expected {seq_len}, got {}",
+                    encoding.len()
+                ),
+            });
+        }
+        flat_ids.extend_from_slice(encoding.ids());
+        match encoding.attention_mask() {
+            Some(mask) => flat_mask.extend(mask.iter().map(|&bit| u32::from(bit))),
+            None => flat_mask.extend(std::iter::repeat_n(1_u32, seq_len)),
+        }
+    }
+
+    let input_ids = Tensor::from_vec(flat_ids, (batch_size, seq_len), device)
+        .map_err(|err| candle_err(&err))?;
+    let attention_mask = Tensor::from_vec(flat_mask, (batch_size, seq_len), device)
+        .map_err(|err| candle_err(&err))?;
+
+    match &cached.model {
+        SequenceClassifierModel::ModernBert(model) => {
+            // `ModernBertForSequenceClassification::forward` in candle-transformers 0.11.1
+            // already applies softmax over the label dimension.
+            model
+                .forward(&input_ids, &attention_mask)
+                .map_err(|err| candle_err(&err))?
+                .to_vec2::<f32>()
+                .map_err(|err| candle_err(&err))
+        }
+        SequenceClassifierModel::XlmRoberta(model) => {
+            let token_type_ids = Tensor::zeros((batch_size, seq_len), DType::U32, device)
+                .map_err(|err| candle_err(&err))?;
+            let logits = model
+                .forward(&input_ids, &attention_mask, &token_type_ids)
+                .map_err(|err| candle_err(&err))?;
+            softmax_last_dim(&logits)
+                .map_err(|err| candle_err(&err))?
+                .to_vec2::<f32>()
+                .map_err(|err| candle_err(&err))
+        }
+    }
 }
 
 fn load_cached_model(
@@ -405,11 +421,11 @@ fn load_cached_model(
         })?;
 
     let weights_path = model_dir.join("model.safetensors");
-    let weights_bytes =
-        std::fs::read(&weights_path).map_err(|err| SemanticScoreError::Inference {
-            reason: format!("failed to read '{}': {err}", weights_path.display()),
-        })?;
-    let vb = VarBuilder::from_buffered_safetensors(weights_bytes, DType::F32, device)
+    // SAFETY: `ferss models pull` streams weights to `<file>.part` and atomically renames them
+    // into place, so installed `model.safetensors` files are never mutated in place. The `VarBuilder`
+    // and its memory mapping are dropped when `load_cached_model` returns after weights are copied
+    // into `F32` tensors.
+    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], DType::F32, device) }
         .map_err(|err| candle_err(&err))?;
 
     let (model, label_indices, max_seq_len, pad_token_id) = match meta.model_type.as_deref() {
@@ -1037,6 +1053,41 @@ mod tests {
             .await?;
         assert!(scorer.is_loaded());
         assert_eq!(predictions.len(), 2);
+        for score in predictions {
+            assert!((score.value() - 0.8808).abs() < 0.02);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scores_more_than_max_inference_batch_clauses_in_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let model_dir = temp.path().join("synth-chunked");
+        let model_id = write_synthetic_modernbert(&model_dir)?;
+
+        let scorer = ModernBertNliScorer::new(LocalMlConfig {
+            model: model_id,
+            model_dir,
+            device: LocalDevicePreference::Cpu,
+            idle_unload: None,
+        })?;
+        let clauses = [
+            "rust",
+            "systems",
+            "programming",
+            "security",
+            "tooling",
+            "linux",
+            "compilers",
+            "databases",
+            "crypto",
+        ];
+        assert!(clauses.len() > MAX_INFERENCE_BATCH);
+        let predictions = scorer
+            .score_criteria("Rust systems programming", &clauses)
+            .await?;
+        assert_eq!(predictions.len(), clauses.len());
         for score in predictions {
             assert!((score.value() - 0.8808).abs() < 0.02);
         }

@@ -1,5 +1,6 @@
 //! High-level application service coordinating discovery, fetching, ingestion, and background polling.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,9 +11,9 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::content::{ExtractArticleError, extract_full_article};
 use crate::db::{
-    IngestEntriesError, ListFeedsError, ListTriageRulesError, PruneError, QueryStreamError,
-    RecordPollError, SaveFullTextError, Store, SubscribeFeedError, UpdateEntryTriageError,
-    UpdateFeedError, UpdateFeedUrlError,
+    FilterSeenEntriesError, IngestEntriesError, ListFeedsError, ListTriageRulesError, PruneError,
+    QueryStreamError, RecordPollError, SaveFullTextError, Store, SubscribeFeedError,
+    UpdateEntryTriageError, UpdateFeedError, UpdateFeedUrlError,
 };
 use crate::discovery::{DiscoverFeedsError, DiscoveredFeed, discover_feeds};
 use crate::domain::{
@@ -104,6 +105,9 @@ pub enum RefreshFeedError {
     /// Reading the feed row failed.
     #[error(transparent)]
     LoadFeed(#[from] ListFeedsError),
+    /// Checking which entries were already ingested or pruned failed.
+    #[error(transparent)]
+    FilterSeen(#[from] FilterSeenEntriesError),
     /// Loading active triage rules failed.
     #[error(transparent)]
     LoadRules(#[from] ListTriageRulesError),
@@ -419,25 +423,45 @@ impl ReaderService {
             )
             .await?;
 
-        let rules = self.store.list_triage_rules().await?;
-        let mut triaged_entries = Vec::with_capacity(parsed.entries.len());
-        for entry in parsed.entries {
-            let new_entry = entry.into_new_entry(feed.id);
-            let decision = self
-                .triage
-                .classify(
-                    &rules,
-                    &TriageInput {
-                        feed_id: new_entry.feed_id,
-                        title: &new_entry.title,
-                        plain_text: &new_entry.plain_text,
-                        author: new_entry.author.as_deref(),
-                    },
-                )
-                .await;
-            triaged_entries.push((new_entry, decision));
-        }
-        let inserted_ids = self.store.ingest_triaged_entries(&triaged_entries).await?;
+        let mut seen_in_payload = HashSet::with_capacity(parsed.entries.len());
+        let candidates: Vec<_> = parsed
+            .entries
+            .into_iter()
+            .map(|entry| entry.into_new_entry(feed.id))
+            .filter(|entry| seen_in_payload.insert(entry.entry_uid.clone()))
+            .collect();
+        let candidate_uids: Vec<_> = candidates
+            .iter()
+            .map(|entry| entry.entry_uid.clone())
+            .collect();
+        let already_seen = self.store.filter_seen_entry_uids(&candidate_uids).await?;
+        let unseen: Vec<_> = candidates
+            .into_iter()
+            .filter(|entry| !already_seen.contains(&entry.entry_uid))
+            .collect();
+
+        let inserted_ids = if unseen.is_empty() {
+            Vec::new()
+        } else {
+            let rules = self.store.list_triage_rules().await?;
+            let mut triaged_entries = Vec::with_capacity(unseen.len());
+            for new_entry in unseen {
+                let decision = self
+                    .triage
+                    .classify(
+                        &rules,
+                        &TriageInput {
+                            feed_id: new_entry.feed_id,
+                            title: &new_entry.title,
+                            plain_text: &new_entry.plain_text,
+                            author: new_entry.author.as_deref(),
+                        },
+                    )
+                    .await;
+                triaged_entries.push((new_entry, decision));
+            }
+            self.store.ingest_triaged_entries(&triaged_entries).await?
+        };
         let entries_added = inserted_ids.len();
 
         let mut full_text_extracted = 0usize;
