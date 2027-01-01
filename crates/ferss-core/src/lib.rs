@@ -1,5 +1,6 @@
 //! Core domain types, storage, feed processing, and synchronization primitives for `ferss`.
 
+pub mod cache;
 pub mod content;
 pub mod db;
 pub mod discovery;
@@ -10,6 +11,11 @@ pub mod search;
 pub mod service;
 pub mod triage;
 
+pub use cache::{
+    CachedArticle, CachedFeedFetch, DEFAULT_ARTICLE_CACHE_TTL, DEFAULT_FEED_CACHE_TTL,
+    MAX_CACHED_ARTICLES, MAX_CACHED_FEEDS, MAX_FEED_CACHE_TTL, MIN_FEED_CACHE_TTL,
+    SharedFetchCache,
+};
 pub use content::{
     ExtractArticleError, ExtractedArticle, extract_full_article, extract_plain_text, sanitize_html,
 };
@@ -57,7 +63,8 @@ pub use triage::{
     ActiveDevice, InitLocalMlError, ModernBertNliScorer, ProbeDeviceError, probe_device,
 };
 pub use triage::{
-    DownloadModelError, InstalledModel, ListModelsError, MODEL_FILES, SemanticScoreError,
-    SemanticScoreFuture, SemanticScorer, TriageEngine, TriageInput, download_hf_model,
-    download_model_from_base, is_model_installed, list_installed_models, model_dir_for,
+    DownloadModelError, InstalledModel, ListModelsError, MAX_SCORE_CACHE_ENTRIES, MODEL_FILES,
+    SemanticScoreCache, SemanticScoreError, SemanticScoreFuture, SemanticScorer, TriageEngine,
+    TriageInput, download_hf_model, download_model_from_base, is_model_installed,
+    list_installed_models, model_dir_for,
 };

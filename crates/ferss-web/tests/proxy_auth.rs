@@ -740,3 +740,59 @@ async fn serve_populates_connect_info_for_trusted_proxies() {
         panic!("server task should shut down cleanly");
     };
 }
+
+#[tokio::test]
+async fn proxy_users_share_fetch_cache_while_staying_isolated() {
+    let feed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&feed_hits);
+    let server = MockServer::start(move |path| match path {
+        "/shared.xml" => {
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                "200 OK",
+                "application/rss+xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Shared Multi-User Feed</title><link>http://example.com/</link>
+<item><guid>u1</guid><title>Shared Entry</title><description>Same feed body</description></item>
+</channel></rss>"#
+                    .to_owned(),
+            )
+        }
+        _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+    })
+    .await;
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir should create");
+    };
+    let secret = "shared-cache-secret";
+    let app = proxy_app(tmp.path().join("users"), Some(secret), None, None);
+    let feed_url = format!("{}/shared.xml", server.base_url);
+
+    seed_user_folder_and_feed(&app, "alice", secret, "AliceOnly", &feed_url).await;
+    seed_user_folder_and_feed(&app, "bob", secret, "BobOnly", &feed_url).await;
+
+    assert_eq!(
+        feed_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "upstream feed should only be fetched once across users"
+    );
+
+    let (status, alice_home) = send_req(
+        &app,
+        proxy_request(Method::GET, "/", Some("alice"), Some(secret), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alice_home.contains("AliceOnly"));
+    assert!(!alice_home.contains("BobOnly"));
+
+    let (status, bob_home) = send_req(
+        &app,
+        proxy_request(Method::GET, "/", Some("bob"), Some(secret), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bob_home.contains("BobOnly"));
+    assert!(!bob_home.contains("AliceOnly"));
+}

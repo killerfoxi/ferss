@@ -1,10 +1,11 @@
 //! Deterministic Tier 0 triage classifier and pluggable async Tier 1/2 semantic scoring interface.
 
+pub mod cache;
 #[cfg(feature = "local-ml")]
 pub mod local_ml;
 pub mod models;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
@@ -12,6 +13,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use thiserror::Error;
+
+pub use cache::{MAX_SCORE_CACHE_ENTRIES, SemanticScoreCache};
+use cache::{hash_text, normalize_clause};
 
 #[cfg(feature = "local-ml")]
 pub use local_ml::{
@@ -97,6 +101,7 @@ pub trait SemanticScorer: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 pub struct TriageEngine {
     semantic: Option<Arc<dyn SemanticScorer>>,
+    score_cache: SemanticScoreCache,
 }
 
 struct SemanticCandidate<'a> {
@@ -114,7 +119,10 @@ impl TriageEngine {
     /// Creates an engine using only deterministic Tier 0 rules (zero ML dependencies).
     #[must_use]
     pub const fn tier0_only() -> Self {
-        Self { semantic: None }
+        Self {
+            semantic: None,
+            score_cache: SemanticScoreCache::new(),
+        }
     }
 
     /// Creates an engine that runs Tier 0 rules first and falls back to `scorer` for enabled
@@ -123,6 +131,7 @@ impl TriageEngine {
     pub fn with_semantic_scorer(scorer: Arc<dyn SemanticScorer>) -> Self {
         Self {
             semantic: Some(scorer),
+            score_cache: SemanticScoreCache::new(),
         }
     }
 
@@ -187,29 +196,84 @@ impl TriageEngine {
             return TriageDecision::normal();
         }
 
-        let predictions = match scorer.score_criteria(&text, &batch.clauses).await {
-            Ok(predictions) => predictions,
-            Err(err) => {
-                // Semantic classifier errors must never break feed polling or triage reapplication.
+        let status = scorer.status();
+        let model_key = model_cache_key(&status);
+        let text_hash = model_key.map(|_| hash_text(&text));
+
+        let mut resolved: Vec<Option<ConfidenceScore>> = vec![None; batch.clauses.len()];
+        let mut clause_to_missing: Vec<Option<usize>> = vec![None; batch.clauses.len()];
+        let mut missing_clauses: Vec<&str> = Vec::new();
+        let mut missing_norm_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut missing_norms: Vec<String> = Vec::new();
+
+        for (idx, &clause) in batch.clauses.iter().enumerate() {
+            let norm = normalize_clause(clause);
+            if let (Some(model), Some(hash)) = (model_key, text_hash)
+                && let Some(score) = self.score_cache.lookup(model, hash, &norm)
+            {
+                resolved[idx] = Some(score);
+                continue;
+            }
+            if let Some(&missing_idx) = missing_norm_to_idx.get(&norm) {
+                clause_to_missing[idx] = Some(missing_idx);
+            } else {
+                let missing_idx = missing_clauses.len();
+                missing_clauses.push(clause);
+                missing_norm_to_idx.insert(norm.clone(), missing_idx);
+                missing_norms.push(norm);
+                clause_to_missing[idx] = Some(missing_idx);
+            }
+        }
+
+        if !missing_clauses.is_empty() {
+            let new_scores = match scorer.score_criteria(&text, &missing_clauses).await {
+                Ok(values) => values,
+                Err(err) => {
+                    // Semantic classifier errors must never break feed polling or triage reapplication.
+                    tracing::warn!(
+                        feed_id = %input.feed_id,
+                        error = %err,
+                        "semantic triage classification failed; leaving entry normal"
+                    );
+                    return TriageDecision::normal();
+                }
+            };
+            if new_scores.len() != missing_clauses.len() {
                 tracing::warn!(
                     feed_id = %input.feed_id,
-                    error = %err,
-                    "semantic triage classification failed; leaving entry normal"
+                    expected = missing_clauses.len(),
+                    actual = new_scores.len(),
+                    "semantic classifier score count mismatch; leaving entry normal"
                 );
                 return TriageDecision::normal();
             }
-        };
-        if predictions.len() != batch.clauses.len() {
-            tracing::warn!(
-                feed_id = %input.feed_id,
-                expected = batch.clauses.len(),
-                actual = predictions.len(),
-                "semantic classifier score count mismatch; leaving entry normal"
-            );
-            return TriageDecision::normal();
+
+            if let (Some(model), Some(hash)) = (model_key, text_hash) {
+                for (norm, &score) in missing_norms.iter().zip(&new_scores) {
+                    self.score_cache.insert(model, hash, norm, score);
+                }
+            }
+            for (slot, missing_idx) in resolved.iter_mut().zip(clause_to_missing) {
+                if let Some(m_idx) = missing_idx {
+                    *slot = Some(new_scores[m_idx]);
+                }
+            }
         }
 
+        let Some(predictions) = resolved.into_iter().collect::<Option<Vec<_>>>() else {
+            return TriageDecision::normal();
+        };
+
         pick_semantic_decision(&batch, &predictions)
+    }
+}
+
+const fn model_cache_key(status: &ClassifierStatus) -> Option<&str> {
+    match status {
+        ClassifierStatus::LocalCpu { model } | ClassifierStatus::LocalGpu { model, .. } => {
+            Some(model.as_str())
+        }
+        ClassifierStatus::Disabled | ClassifierStatus::Unavailable { .. } => None,
     }
 }
 
@@ -969,6 +1033,181 @@ mod tests {
         assert_eq!(
             decision.filter_reason.as_deref(),
             Some("Topic: Global Tier 2 — Chaos Communication Congress (*c3) talks (89%)")
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct DynamicModelScorer {
+        model: std::sync::Mutex<String>,
+        captured: std::sync::Mutex<Vec<Vec<String>>>,
+        score_map: HashMap<String, f32>,
+    }
+
+    impl SemanticScorer for DynamicModelScorer {
+        fn status(&self) -> ClassifierStatus {
+            let model = self
+                .model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            ClassifierStatus::LocalCpu { model }
+        }
+
+        fn score_criteria<'a>(
+            &'a self,
+            _text: &'a str,
+            criteria: &'a [&'a str],
+        ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>> {
+            self.captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(criteria.iter().map(|s| (*s).to_owned()).collect());
+            let outcome = criteria
+                .iter()
+                .map(|clause| {
+                    let val = self
+                        .score_map
+                        .get(&clause.trim().to_lowercase())
+                        .copied()
+                        .unwrap_or(0.10);
+                    ConfidenceScore::new(val)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| SemanticScoreError::Inference {
+                    reason: err.to_string(),
+                });
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn make_dynamic_scorer() -> Arc<DynamicModelScorer> {
+        Arc::new(DynamicModelScorer {
+            model: std::sync::Mutex::new("model-v1".to_owned()),
+            captured: std::sync::Mutex::new(Vec::new()),
+            score_map: HashMap::from([
+                ("rust compilers".to_owned(), 0.88),
+                ("database internals".to_owned(), 0.81),
+                ("security advisories".to_owned(), 0.92),
+            ]),
+        })
+    }
+
+    fn captured_batches(scorer: &DynamicModelScorer) -> Vec<Vec<String>> {
+        scorer
+            .captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn score_cache_hits_across_feeds_rules_and_misses_on_model_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let feed_a = FeedId::new();
+        let feed_b = FeedId::new();
+        let scorer = make_dynamic_scorer();
+        let engine =
+            TriageEngine::with_semantic_scorer(Arc::clone(&scorer) as Arc<dyn SemanticScorer>);
+
+        // Two rules share "Rust Compilers" / "rust compilers" in the same classify call.
+        let rule_a1 = make_rule(
+            Some(feed_a),
+            "Highlight Rust",
+            TriageAction::Highlight,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("Rust Compilers, database internals")?,
+                threshold: ConfidenceScore::new(0.80)?,
+            },
+            true,
+        )?;
+        let rule_a2 = make_rule(
+            Some(feed_a),
+            "Mute Rust",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("rust compilers")?,
+                threshold: ConfidenceScore::new(0.50)?,
+            },
+            true,
+        )?;
+        let input_a = TriageInput {
+            feed_id: feed_a,
+            title: "Incremental query evaluation in rustc",
+            plain_text: "Compiler engineering notes",
+            author: None,
+        };
+        let decision_a = engine.classify(&[rule_a1, rule_a2], &input_a).await;
+        assert_eq!(decision_a.filter_state, FilterState::Highlighted);
+        assert_eq!(
+            decision_a.relevance_score,
+            Some(ConfidenceScore::new(0.88)?)
+        );
+        assert_eq!(
+            captured_batches(&scorer),
+            vec![vec![
+                "Rust Compilers".to_owned(),
+                "database internals".to_owned(),
+            ]]
+        );
+
+        // Different feed, action, and threshold with identical clauses hits cache (0 new calls).
+        let rule_b_full_hit = make_rule(
+            Some(feed_b),
+            "Mute Rust High",
+            TriageAction::Mute,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("RUST COMPILERS")?,
+                threshold: ConfidenceScore::new(0.85)?,
+            },
+            true,
+        )?;
+        let input_b = TriageInput {
+            feed_id: feed_b,
+            title: input_a.title,
+            plain_text: input_a.plain_text,
+            author: Some("Different Author"),
+        };
+        let decision_b = engine
+            .classify(std::slice::from_ref(&rule_b_full_hit), &input_b)
+            .await;
+        assert_eq!(decision_b.filter_state, FilterState::Muted);
+        assert_eq!(captured_batches(&scorer).len(), 1);
+
+        // Partial hit: only the new clause ("security advisories") is sent to the scorer.
+        let rule_b_partial = make_rule(
+            Some(feed_b),
+            "Mixed Topics",
+            TriageAction::Highlight,
+            TriageMatcher::Semantic {
+                criterion: RulePattern::parse("rust compilers, security advisories")?,
+                threshold: ConfidenceScore::new(0.90)?,
+            },
+            true,
+        )?;
+        let decision_partial = engine.classify(&[rule_b_partial], &input_b).await;
+        assert_eq!(decision_partial.filter_state, FilterState::Highlighted);
+        assert_eq!(
+            decision_partial.relevance_score,
+            Some(ConfidenceScore::new(0.92)?)
+        );
+        assert_eq!(
+            captured_batches(&scorer)[1],
+            vec!["security advisories".to_owned()]
+        );
+
+        // Switching the reported model name misses the cache cleanly.
+        "model-v2".clone_into(
+            &mut scorer
+                .model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let decision_v2 = engine.classify(&[rule_b_full_hit], &input_b).await;
+        assert_eq!(decision_v2.filter_state, FilterState::Muted);
+        assert_eq!(
+            captured_batches(&scorer)[2],
+            vec!["RUST COMPILERS".to_owned()]
         );
         Ok(())
     }

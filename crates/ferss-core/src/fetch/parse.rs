@@ -97,6 +97,26 @@ impl ParsedEntry {
             fetched_at: self.fetched_at,
         }
     }
+
+    /// Clones this parsed entry and attaches a database [`FeedId`] so shared cached feeds can
+    /// ingest into multiple isolated stores without re-parsing XML.
+    #[must_use]
+    pub fn to_new_entry(&self, feed_id: FeedId) -> NewEntry {
+        NewEntry {
+            entry_uid: self.entry_uid.clone(),
+            feed_id,
+            guid: self.guid.clone(),
+            url: self.url.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            summary_html: self.summary_html.clone(),
+            content_html: self.content_html.clone(),
+            full_text_html: None,
+            plain_text: self.plain_text.clone(),
+            published_at: self.published_at,
+            fetched_at: self.fetched_at,
+        }
+    }
 }
 
 /// Normalized feed metadata and sanitized entries returned by [`parse_feed`].

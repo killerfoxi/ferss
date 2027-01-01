@@ -9,9 +9,9 @@ use ferss_core::{
     ArticleUrl, ClassifierStatus, ConfidenceScore, FeedFormat, FeedHttpClient,
     FeedHttpClientConfig, FeedTitle, FeedUrl, FolderId, FullTextMode, NewTriageRule, PollerConfig,
     ReadFilter, ReaderService, RefreshStatus, RetentionPolicy, RulePattern, SearchQuery,
-    SemanticScoreError, SemanticScoreFuture, SemanticScorer, SortOrder, Store, StreamQuery,
-    StreamScope, SubscribeFailureKind, SubscribeJobId, SubscribeJobStatus, SubscribeProgress,
-    SubscribeStage, TriageAction, TriageEngine, TriageMatcher, UnixMillis,
+    SemanticScoreError, SemanticScoreFuture, SemanticScorer, SharedFetchCache, SortOrder, Store,
+    StreamQuery, StreamScope, SubscribeFailureKind, SubscribeJobId, SubscribeJobStatus,
+    SubscribeProgress, SubscribeStage, TriageAction, TriageEngine, TriageMatcher, UnixMillis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -907,6 +907,225 @@ async fn start_subscribe_job_lifecycle_and_error_kinds() -> Result<(), Box<dyn s
     assert!(
         folder_failed,
         "missing folder job should fail with NotFound"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RecordingClauseScorer {
+    scored_pairs: Mutex<Vec<String>>,
+}
+
+impl SemanticScorer for RecordingClauseScorer {
+    fn status(&self) -> ClassifierStatus {
+        ClassifierStatus::LocalCpu {
+            model: "shared-test-model".to_owned(),
+        }
+    }
+
+    fn score_criteria<'a>(
+        &'a self,
+        _text: &'a str,
+        criteria: &'a [&'a str],
+    ) -> SemanticScoreFuture<'a, Result<Vec<ConfidenceScore>, SemanticScoreError>> {
+        if let Ok(mut guard) = self.scored_pairs.lock() {
+            for clause in criteria {
+                guard.push((*clause).to_owned());
+            }
+        }
+        let score = ConfidenceScore::new(0.90).unwrap_or_default();
+        let scores = vec![score; criteria.len()];
+        Box::pin(async move { Ok(scores) })
+    }
+}
+
+async fn start_shared_content_server() -> (MockServer, Arc<std::sync::OnceLock<String>>) {
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let base_ref = Arc::clone(&base_holder);
+    let article_html = r"<!doctype html><html><head><title>Shared Article</title></head><body>
+        <article><h1>Shared Article Title</h1>
+        <p>This substantial article body is fetched once and extracted by Readability for multiple isolated users sharing one fetch cache.</p>
+        <p>A second paragraph provides enough content length so extraction succeeds deterministically across test runs.</p>
+        </article></body></html>";
+
+    let server = MockServer::start(move |req| {
+        let base = base_ref.get().map_or("", String::as_str);
+        match req.path.as_str() {
+            "/shared.xml" => MockResponse::ok(
+                "application/rss+xml",
+                format!(
+                    r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Shared Feed</title>
+                    <item><guid>s1</guid><title>Shared Post</title><link>{base}/article/1</link><description>Short summary</description></item>
+                    </channel></rss>"#
+                ),
+            )
+            .with_header("ETag", "\"shared-v1\""),
+            "/article/1" => MockResponse::ok("text/html", article_html),
+            _ => MockResponse {
+                status: "404 Not Found",
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        }
+    })
+    .await;
+    let _ = base_holder.set(server.base_url.clone());
+    (server, base_holder)
+}
+
+async fn make_shared_test_service(
+    client: FeedHttpClient,
+    fetch_cache: Arc<SharedFetchCache>,
+    triage: Arc<TriageEngine>,
+) -> Result<Arc<ReaderService>, Box<dyn std::error::Error>> {
+    let service = Arc::new(
+        ReaderService::new(
+            Arc::new(Store::open_in_memory().await?),
+            client,
+            PollerConfig::default(),
+            RetentionPolicy::default(),
+        )
+        .with_fetch_cache(fetch_cache)
+        .with_triage(triage),
+    );
+    service
+        .store()
+        .create_triage_rule(
+            NewTriageRule {
+                feed_id: None,
+                name: RulePattern::parse("Rust")?,
+                action: TriageAction::Highlight,
+                matcher: TriageMatcher::Semantic {
+                    criterion: RulePattern::parse("systems programming")?,
+                    threshold: ConfidenceScore::new(0.75)?,
+                },
+                enabled: true,
+            },
+            UnixMillis::now(),
+        )
+        .await?;
+    Ok(service)
+}
+
+async fn first_entry_id(
+    service: &ReaderService,
+    feed_id: ferss_core::FeedId,
+) -> Result<ferss_core::EntryId, Box<dyn std::error::Error>> {
+    Ok(service
+        .store()
+        .query_stream(StreamQuery {
+            scope: StreamScope::Feed(feed_id),
+            read_filter: ReadFilter::All,
+            sort: SortOrder::NewestFirst,
+            limit: 10,
+            offset: 0,
+        })
+        .await?[0]
+        .id)
+}
+
+#[tokio::test]
+async fn shared_fetch_and_score_caches_deduplicate_across_isolated_users()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (server, _base_holder) = start_shared_content_server().await;
+    let shared_cache = Arc::new(SharedFetchCache::new());
+    let scorer = Arc::new(RecordingClauseScorer {
+        scored_pairs: Mutex::new(Vec::new()),
+    });
+    let shared_triage = Arc::new(TriageEngine::with_semantic_scorer(
+        Arc::clone(&scorer) as Arc<dyn SemanticScorer>
+    ));
+    let client = FeedHttpClient::new(FeedHttpClientConfig {
+        user_agent: "ferss-test/0.1".to_owned(),
+        timeout: Duration::from_secs(5),
+        max_body_bytes: 1024 * 1024,
+        max_redirects: 5,
+    })?;
+
+    let user_a = make_shared_test_service(
+        client.clone(),
+        Arc::clone(&shared_cache),
+        Arc::clone(&shared_triage),
+    )
+    .await?;
+    let user_b = make_shared_test_service(client, shared_cache, shared_triage).await?;
+
+    let feed_url = FeedUrl::parse(&server.url("/shared.xml"))?;
+    let sub_a = user_a
+        .subscribe(feed_url.clone(), None, None, FullTextMode::Manual)
+        .await?;
+    let sub_b = user_b
+        .subscribe(feed_url, None, None, FullTextMode::Manual)
+        .await?;
+    assert!(matches!(
+        sub_a.refresh.status,
+        RefreshStatus::Updated {
+            entries_added: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        sub_b.refresh.status,
+        RefreshStatus::Updated {
+            entries_added: 1,
+            ..
+        }
+    ));
+
+    // Upstream feed HTTP endpoint hit only once; semantic scorer called only once for the clause.
+    assert_eq!(
+        server
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path == "/shared.xml")
+            .count(),
+        1
+    );
+    assert_eq!(
+        *scorer
+            .scored_pairs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec!["systems programming".to_owned()]
+    );
+
+    // Refreshing all feeds when ETag matches returns NotModified with zero HTTP traffic.
+    let outcomes = user_b.refresh_all_feeds().await?;
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0].status,
+        RefreshStatus::NotModified { .. }
+    ));
+    assert_eq!(
+        server
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path == "/shared.xml")
+            .count(),
+        1
+    );
+
+    // Fetching full text for the same article across both users hits the article endpoint once.
+    let full_a = user_a
+        .fetch_entry_full_text(first_entry_id(&user_a, sub_a.feed.id).await?)
+        .await?;
+    let full_b = user_b
+        .fetch_entry_full_text(first_entry_id(&user_b, sub_b.feed.id).await?)
+        .await?;
+    assert!(
+        full_a
+            .full_text_html
+            .as_ref()
+            .is_some_and(|html| html.as_str().contains("Readability"))
+    );
+    assert_eq!(full_a.full_text_html, full_b.full_text_html);
+    assert_eq!(
+        server
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path == "/article/1")
+            .count(),
+        1
     );
     Ok(())
 }

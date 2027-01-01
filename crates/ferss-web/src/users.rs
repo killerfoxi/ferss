@@ -10,8 +10,8 @@ use ferss_core::db::{
 };
 use ferss_core::{
     BuildHttpClientError, ClearEntriesStats, FeedHttpClient, FeedHttpClientConfig, FeedId,
-    PollerConfig, PurgeFeedStats, ReaderService, RetentionPolicy, SidebarSummary, Store,
-    StoreStats, TriageEngine, UnixMillis, Username,
+    PollerConfig, PurgeFeedStats, ReaderService, RetentionPolicy, SharedFetchCache, SidebarSummary,
+    Store, StoreStats, TriageEngine, UnixMillis, Username,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -149,6 +149,7 @@ pub struct UserStoreManager {
     poller_config: PollerConfig,
     retention_policy: RetentionPolicy,
     http_client: FeedHttpClient,
+    fetch_cache: Arc<SharedFetchCache>,
     triage: Arc<TriageEngine>,
     stores: RwLock<BTreeMap<Username, Arc<ReaderService>>>,
     open_lock: Mutex<()>,
@@ -175,6 +176,7 @@ impl UserStoreManager {
             poller_config,
             retention_policy,
             http_client,
+            fetch_cache: Arc::new(SharedFetchCache::new()),
             triage: Arc::new(TriageEngine::tier0_only()),
             stores: RwLock::new(BTreeMap::new()),
             open_lock: Mutex::new(()),
@@ -228,6 +230,7 @@ impl UserStoreManager {
                 self.poller_config,
                 self.retention_policy,
             )
+            .with_fetch_cache(Arc::clone(&self.fetch_cache))
             .with_triage(Arc::clone(&self.triage)),
         );
         self.stores

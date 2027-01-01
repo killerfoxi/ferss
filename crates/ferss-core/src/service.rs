@@ -10,6 +10,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::cache::{CachedArticle, CachedFeedFetch, SharedFetchCache};
 use crate::content::{ExtractArticleError, extract_full_article};
 use crate::db::{
     FilterSeenEntriesError, IngestEntriesError, ListFeedsError, ListTriageRulesError, PruneError,
@@ -232,6 +233,7 @@ pub struct ReaderService {
     poller_config: PollerConfig,
     retention: RetentionPolicy,
     triage: Arc<TriageEngine>,
+    fetch_cache: Arc<SharedFetchCache>,
     refresh_status: Mutex<RefreshJobStatus>,
     subscribe_jobs: Mutex<HashMap<SubscribeJobId, SubscribeJobEntry>>,
 }
@@ -251,6 +253,7 @@ impl ReaderService {
             poller_config,
             retention,
             triage: Arc::new(TriageEngine::tier0_only()),
+            fetch_cache: Arc::new(SharedFetchCache::new()),
             refresh_status: Mutex::new(RefreshJobStatus::Idle),
             subscribe_jobs: Mutex::new(HashMap::new()),
         }
@@ -260,6 +263,13 @@ impl ReaderService {
     #[must_use]
     pub fn with_triage(mut self, triage: Arc<TriageEngine>) -> Self {
         self.triage = triage;
+        self
+    }
+
+    /// Replaces the shared feed-fetch and Readability extraction cache.
+    #[must_use]
+    pub fn with_fetch_cache(mut self, fetch_cache: Arc<SharedFetchCache>) -> Self {
+        self.fetch_cache = fetch_cache;
         self
     }
 
@@ -376,7 +386,7 @@ impl ReaderService {
         }
 
         let refresh = self
-            .refresh_feed_with_progress(feed.id, &mut on_progress)
+            .refresh_feed_with_progress(feed.id, true, &mut on_progress)
             .await?;
         let updated_feed = self
             .store
@@ -551,12 +561,14 @@ impl ReaderService {
     /// Returns [`RefreshFeedError`] if the feed is missing or database persistence fails.
     pub async fn refresh_feed(&self, feed_id: FeedId) -> Result<RefreshOutcome, RefreshFeedError> {
         let mut noop = |_| {};
-        self.refresh_feed_with_progress(feed_id, &mut noop).await
+        self.refresh_feed_with_progress(feed_id, false, &mut noop)
+            .await
     }
 
     async fn refresh_feed_with_progress<F>(
         &self,
         feed_id: FeedId,
+        use_cache: bool,
         on_progress: &mut F,
     ) -> Result<RefreshOutcome, RefreshFeedError>
     where
@@ -579,6 +591,12 @@ impl ReaderService {
             total: None,
             detail: "Fetching feed…".to_owned(),
         });
+
+        if use_cache && let Some(cached) = self.fetch_cache.cached_feed(&feed.feed_url) {
+            return self
+                .handle_cached_feed(&feed, cached, base_interval, now, on_progress)
+                .await;
+        }
 
         let fetch_result = self
             .client
@@ -621,31 +639,129 @@ impl ReaderService {
                 cache_max_age,
                 permanent_redirect,
             } => {
-                let redirected_to = self
-                    .apply_permanent_redirect(&feed, permanent_redirect, now)
-                    .await?;
-                let next_poll_at = compute_next_poll_at(now, base_interval, 0, None, cache_max_age);
-                self.store
-                    .record_poll_not_modified(
-                        feed_id,
-                        &PollSuccess {
-                            etag,
-                            last_modified,
-                            fetched_at: now,
-                            next_poll_at,
-                        },
-                    )
-                    .await?;
-                Ok(RefreshOutcome {
-                    feed_id,
-                    status: RefreshStatus::NotModified { redirected_to },
-                })
+                self.handle_not_modified_feed(
+                    &feed,
+                    etag,
+                    last_modified,
+                    cache_max_age,
+                    permanent_redirect,
+                    base_interval,
+                    now,
+                )
+                .await
             }
             FeedFetchOutcome::Updated(fetched) => {
                 self.handle_updated_feed(&feed, fetched, base_interval, now, on_progress)
                     .await
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps refresh_feed_with_progress focused and concise"
+    )]
+    async fn handle_not_modified_feed(
+        &self,
+        feed: &Feed,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        cache_max_age: Option<Duration>,
+        permanent_redirect: Option<FeedUrl>,
+        base_interval: Duration,
+        now: UnixMillis,
+    ) -> Result<RefreshOutcome, RefreshFeedError> {
+        let redirected_to = self
+            .apply_permanent_redirect(feed, permanent_redirect, now)
+            .await?;
+        self.fetch_cache.touch_feed_validators(
+            &feed.feed_url,
+            etag.as_deref(),
+            last_modified.as_deref(),
+            cache_max_age,
+        );
+        if let Some(new_url) = &redirected_to {
+            self.fetch_cache.touch_feed_validators(
+                new_url,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                cache_max_age,
+            );
+        }
+        let next_poll_at = compute_next_poll_at(now, base_interval, 0, None, cache_max_age);
+        self.store
+            .record_poll_not_modified(
+                feed.id,
+                &PollSuccess {
+                    etag,
+                    last_modified,
+                    fetched_at: now,
+                    next_poll_at,
+                },
+            )
+            .await?;
+        Ok(RefreshOutcome {
+            feed_id: feed.id,
+            status: RefreshStatus::NotModified { redirected_to },
+        })
+    }
+
+    async fn handle_cached_feed<F>(
+        &self,
+        feed: &Feed,
+        cached: CachedFeedFetch,
+        base_interval: Duration,
+        now: UnixMillis,
+        on_progress: &mut F,
+    ) -> Result<RefreshOutcome, RefreshFeedError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
+        let redirected_to = self
+            .apply_permanent_redirect(feed, cached.permanent_redirect.clone(), now)
+            .await?;
+        let validators_match = feed.last_success_at.is_some()
+            && ((cached.etag.is_some() && cached.etag == feed.etag)
+                || (cached.last_modified.is_some() && cached.last_modified == feed.last_modified));
+        if validators_match {
+            let next_poll_at =
+                compute_next_poll_at(now, base_interval, 0, None, cached.cache_max_age);
+            self.store
+                .record_poll_not_modified(
+                    feed.id,
+                    &PollSuccess {
+                        etag: cached.etag,
+                        last_modified: cached.last_modified,
+                        fetched_at: now,
+                        next_poll_at,
+                    },
+                )
+                .await?;
+            return Ok(RefreshOutcome {
+                feed_id: feed.id,
+                status: RefreshStatus::NotModified { redirected_to },
+            });
+        }
+
+        on_progress(SubscribeProgress {
+            stage: SubscribeStage::Parsing,
+            percent: 28,
+            current: None,
+            total: None,
+            detail: "Parsing feed entries…".to_owned(),
+        });
+        self.ingest_parsed_feed(
+            feed,
+            &cached.parsed,
+            cached.etag,
+            cached.last_modified,
+            cached.cache_max_age,
+            cached.fetched_at,
+            redirected_to,
+            base_interval,
+            on_progress,
+        )
+        .await
     }
 
     async fn handle_updated_feed<F>(
@@ -678,7 +794,7 @@ impl ReaderService {
         })
         .await?;
         let parsed = match parsed {
-            Ok(parsed) => parsed,
+            Ok(parsed) => Arc::new(parsed),
             Err(err) => {
                 return self
                     .record_parse_failure(feed, base_interval, err, now)
@@ -686,18 +802,58 @@ impl ReaderService {
             }
         };
 
+        self.fetch_cache.insert_feed(
+            &feed.feed_url,
+            CachedFeedFetch {
+                parsed: Arc::clone(&parsed),
+                permanent_redirect: redirected_to.clone(),
+                etag: fetched.etag.clone(),
+                last_modified: fetched.last_modified.clone(),
+                cache_max_age: fetched.cache_max_age,
+                fetched_at: fetched.fetched_at,
+            },
+        );
+
+        self.ingest_parsed_feed(
+            feed,
+            &parsed,
+            fetched.etag,
+            fetched.last_modified,
+            fetched.cache_max_age,
+            fetched.fetched_at,
+            redirected_to,
+            base_interval,
+            on_progress,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared ingestion path avoids duplicating metadata, full-text, and poll persistence"
+    )]
+    async fn ingest_parsed_feed<F>(
+        &self,
+        feed: &Feed,
+        parsed: &crate::fetch::ParsedFeed,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        cache_max_age: Option<Duration>,
+        fetched_at: UnixMillis,
+        redirected_to: Option<FeedUrl>,
+        base_interval: Duration,
+        on_progress: &mut F,
+    ) -> Result<RefreshOutcome, RefreshFeedError>
+    where
+        F: FnMut(SubscribeProgress) + Send,
+    {
         self.store
-            .update_feed_metadata(
-                feed.id,
-                &parsed.title,
-                parsed.site_url.as_ref(),
-                fetched.fetched_at,
-            )
+            .update_feed_metadata(feed.id, &parsed.title, parsed.site_url.as_ref(), fetched_at)
             .await?;
 
         let fetches_on_poll = feed.full_text_mode.fetches_on_poll();
         let inserted_ids = self
-            .ingest_new_entries(feed.id, parsed.entries, fetches_on_poll, on_progress)
+            .ingest_new_entries(feed.id, &parsed.entries, fetches_on_poll, on_progress)
             .await?;
         let entries_added = inserted_ids.len();
 
@@ -720,20 +876,14 @@ impl ReaderService {
             }
         }
 
-        let next_poll_at = compute_next_poll_at(
-            fetched.fetched_at,
-            base_interval,
-            0,
-            None,
-            fetched.cache_max_age,
-        );
+        let next_poll_at = compute_next_poll_at(fetched_at, base_interval, 0, None, cache_max_age);
         self.store
             .record_poll_success(
                 feed.id,
                 &PollSuccess {
-                    etag: fetched.etag,
-                    last_modified: fetched.last_modified,
-                    fetched_at: fetched.fetched_at,
+                    etag,
+                    last_modified,
+                    fetched_at,
                     next_poll_at,
                 },
             )
@@ -752,7 +902,7 @@ impl ReaderService {
     async fn ingest_new_entries<F>(
         &self,
         feed_id: FeedId,
-        parsed_entries: Vec<crate::fetch::ParsedEntry>,
+        parsed_entries: &[crate::fetch::ParsedEntry],
         fetches_on_poll: bool,
         on_progress: &mut F,
     ) -> Result<Vec<EntryId>, RefreshFeedError>
@@ -761,8 +911,8 @@ impl ReaderService {
     {
         let mut seen_in_payload = HashSet::with_capacity(parsed_entries.len());
         let candidates: Vec<_> = parsed_entries
-            .into_iter()
-            .map(|entry| entry.into_new_entry(feed_id))
+            .iter()
+            .map(|entry| entry.to_new_entry(feed_id))
             .filter(|entry| seen_in_payload.insert(entry.entry_uid.clone()))
             .collect();
         let candidate_uids: Vec<_> = candidates
@@ -992,7 +1142,11 @@ impl ReaderService {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return Ok(None);
                 };
-                service.refresh_feed(feed_id).await.map(Some)
+                let mut noop = |_| {};
+                service
+                    .refresh_feed_with_progress(feed_id, true, &mut noop)
+                    .await
+                    .map(Some)
             });
         }
 
@@ -1026,17 +1180,28 @@ impl ReaderService {
             .url
             .ok_or(FetchFullTextError::MissingUrl { entry_id })?;
 
-        let page = self.client.fetch_html(&article_url).await?;
-        let page_body = page.body;
-        let final_url = page.final_url;
-        let extracted =
-            tokio::task::spawn_blocking(move || extract_full_article(&page_body, &final_url))
-                .await??;
+        let cached_article = if let Some(article) = self.fetch_cache.cached_article(&article_url) {
+            article
+        } else {
+            let page = self.client.fetch_html(&article_url).await?;
+            let page_body = page.body;
+            let final_url = page.final_url;
+            let extracted =
+                tokio::task::spawn_blocking(move || extract_full_article(&page_body, &final_url))
+                    .await??;
+            let article = Arc::new(CachedArticle {
+                html: extracted.html,
+                plain_text: extracted.plain_text,
+            });
+            self.fetch_cache
+                .insert_article(&article_url, Arc::clone(&article));
+            article
+        };
         self.store
             .save_full_text(
                 entry_id,
-                &extracted.html,
-                &extracted.plain_text,
+                &cached_article.html,
+                &cached_article.plain_text,
                 UnixMillis::now(),
             )
             .await?;
